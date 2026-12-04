@@ -1,0 +1,185 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Hyper Animus WDM kernel driver (Animus.sys). Build on Windows with Visual Studio + WDK. -->
+<Project DefaultTargets="Build" ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{481948EF-E6F0-47F8-B090-125250481F9F}</ProjectGuid>
+    <TemplateGuid>{dd38f7fc-d7bd-488b-9242-7d8754cde80d}</TemplateGuid>
+    <RootNamespace>Animus</RootNamespace>
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>WDM</DriverType>
+    <TargetVersion>Windows7</TargetVersion>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+
+  <PropertyGroup Condition="'$(Configuration)'=='Debug'">
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <!-- Avoid requiring Spectre-mitigated libs on a fresh WDK install. Set to
+         'Spectre' once you have them installed if you want the mitigation. -->
+    <SpectreMitigation>false</SpectreMitigation>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)'=='Release'">
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <SpectreMitigation>false</SpectreMitigation>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <!-- Kernel C++: no exceptions, no RTTI, C++17. -->
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <ExceptionHandling>false</ExceptionHandling>
+      <RuntimeTypeInfo>false</RuntimeTypeInfo>
+      <TreatWarningAsError>true</TreatWarningAsError>
+      <WarningLevel>Level4</WarningLevel>
+      <!-- Kernel mode has no CRT thread-safe static-init helpers, so disable
+           them; function-local statics then use a plain guard flag, constructed
+           at PASSIVE_LEVEL on first use (DriverEntry). -->
+      <AdditionalOptions>/Zc:threadSafeInit- %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <!-- No EntryPointSymbol override: the WDK toolset wires GsDriverEntry ->
+         DriverEntry and sets up the /GS cookie for us. -->
+    <Link>
+      <AdditionalDependencies>wdmsec.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <ItemGroup>
+    <!-- driver shell -->
+    <ClCompile Include="driver.cpp" />
+    <ClCompile Include="device.cpp" />
+    <!-- shared -->
+    <ClCompile Include="..\shared\status.cpp" />
+    <!-- platform -->
+    <ClCompile Include="..\platform\codex\codex.cpp" />
+    <ClCompile Include="..\platform\smp\smp.cpp" />
+    <ClCompile Include="..\core\serial\serial_log.cpp" />
+    <ClCompile Include="..\core\script\expr.cpp" />
+    <ClCompile Include="..\core\disasm\insn.cpp" />
+    <!-- core -->
+    <ClCompile Include="..\core\hypervisor.cpp" />
+    <ClCompile Include="..\core\backend\backend_factory.cpp" />
+    <ClCompile Include="..\core\exit\exit_reason.cpp" />
+    <ClCompile Include="..\core\exit\exit_dispatch.cpp" />
+    <!-- arch backends -->
+    <ClCompile Include="..\arch\intel\vmx\vmx_backend.cpp" />
+    <ClCompile Include="..\arch\amd\svm\svm_backend.cpp" />
+    <!-- EPT / NPT -->
+    <ClCompile Include="..\arch\intel\ept\ept.cpp" />
+    <ClCompile Include="..\arch\amd\npt\npt.cpp" />
+    <!-- core: hook + filter + dirty logging -->
+    <ClCompile Include="..\core\hook\hook.cpp" />
+    <ClCompile Include="..\core\filter\filter.cpp" />
+    <ClCompile Include="..\core\dirty\dirty_log.cpp" />
+    <ClCompile Include="..\core\debug\debug_state.cpp" />
+    <ClCompile Include="..\core\emulate\syscall_log.cpp" />
+    <ClCompile Include="..\core\emulate\after_scrub.cpp" />
+    <ClCompile Include="..\core\evade\evade.cpp" />
+    <ClCompile Include="..\core\idt\idt_guard.cpp" />
+    <ClCompile Include="..\core\trace\exit_trace.cpp" />
+    <ClCompile Include="..\core\process\process_track.cpp" />
+    <!-- core: spoof -->
+    <ClCompile Include="..\core\spoof\shapeshift.cpp" />
+    <ClCompile Include="..\core\spoof\timing_jitter.cpp" />
+    <ClCompile Include="..\core\spoof\smbios_wmi.cpp" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- MASM assembly -->
+    <MASM Include="..\platform\cpu\cpu_asm.asm" />
+    <MASM Include="..\arch\intel\vmx\vmx_asm.asm" />
+    <MASM Include="..\arch\amd\svm\svm_asm.asm" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- shared -->
+    <ClInclude Include="..\shared\types.hpp" />
+    <ClInclude Include="..\shared\status.hpp" />
+    <ClInclude Include="..\shared\vendor_id.hpp" />
+    <ClInclude Include="..\shared\bits.hpp" />
+    <ClInclude Include="..\shared\address.hpp" />
+    <!-- platform -->
+    <ClInclude Include="..\platform\cpu\cpuid.hpp" />
+    <ClInclude Include="..\platform\cpu\msr.hpp" />
+    <ClInclude Include="..\platform\cpu\control_regs.hpp" />
+    <ClInclude Include="..\platform\cpu\vendor_detect.hpp" />
+    <ClInclude Include="..\platform\cpu\cpu_asm.hpp" />
+    <ClInclude Include="..\platform\codex\codex.hpp" />
+    <ClInclude Include="..\platform\codex\codex_level.hpp" />
+    <ClInclude Include="..\core\serial\serial_log.hpp" />
+    <ClInclude Include="..\core\script\expr.hpp" />
+    <ClInclude Include="..\core\disasm\insn.hpp" />
+    <ClInclude Include="..\platform\memory\pool.hpp" />
+    <ClInclude Include="..\platform\memory\contiguous.hpp" />
+    <ClInclude Include="..\platform\memory\memory_mapper.hpp" />
+    <ClInclude Include="..\platform\memory\guest_va.hpp" />
+    <ClInclude Include="..\platform\smp\smp.hpp" />
+    <ClInclude Include="..\platform\apic\apic.hpp" />
+    <ClInclude Include="..\platform\pci\pci.hpp" />
+    <!-- arch defs -->
+    <ClInclude Include="..\arch\x86\msr_defs.hpp" />
+    <ClInclude Include="..\arch\x86\cpuid_defs.hpp" />
+    <ClInclude Include="..\arch\x86\mtrr.hpp" />
+    <!-- intel -->
+    <ClInclude Include="..\arch\intel\vmx\vmx_backend.hpp" />
+    <ClInclude Include="..\arch\intel\vmx\vmx_defs.hpp" />
+    <ClInclude Include="..\arch\intel\vmx\vmcs.hpp" />
+    <ClInclude Include="..\arch\intel\ept\ept.hpp" />
+    <!-- amd -->
+    <ClInclude Include="..\arch\amd\svm\svm_backend.hpp" />
+    <ClInclude Include="..\arch\amd\svm\svm_defs.hpp" />
+    <ClInclude Include="..\arch\amd\svm\vmcb.hpp" />
+    <ClInclude Include="..\arch\amd\npt\npt.hpp" />
+    <!-- core -->
+    <ClInclude Include="..\core\hypervisor.hpp" />
+    <ClInclude Include="..\core\vcpu.hpp" />
+    <ClInclude Include="..\core\slat.hpp" />
+    <ClInclude Include="..\core\backend\virtualization.hpp" />
+    <ClInclude Include="..\core\backend\backend_factory.hpp" />
+    <ClInclude Include="..\core\exit\exit_reason.hpp" />
+    <ClInclude Include="..\core\exit\exit_dispatch.hpp" />
+    <ClInclude Include="..\core\hook\hook.hpp" />
+    <ClInclude Include="..\core\filter\filter.hpp" />
+    <ClInclude Include="..\core\dirty\dirty_log.hpp" />
+    <ClInclude Include="..\core\spoof\shapeshift.hpp" />
+    <ClInclude Include="..\core\spoof\timing_jitter.hpp" />
+    <ClInclude Include="..\core\spoof\smbios_wmi.hpp" />
+    <ClInclude Include="..\core\event\event_inject.hpp" />
+    <ClInclude Include="..\core\emulate\syscall_emu.hpp" />
+    <ClInclude Include="..\core\hypercall\hypercall.hpp" />
+    <ClInclude Include="..\core\debug\ktrap_frame.hpp" />
+    <ClInclude Include="..\core\debug\debug_state.hpp" />
+    <ClInclude Include="..\core\emulate\syscall_log.hpp" />
+    <ClInclude Include="..\core\emulate\after_scrub.hpp" />
+    <ClInclude Include="..\core\evade\evade.hpp" />
+    <ClInclude Include="..\core\idt\idt_guard.hpp" />
+    <ClInclude Include="..\core\trace\exit_trace.hpp" />
+    <ClInclude Include="..\core\process\process_track.hpp" />
+    <ClInclude Include="..\core\debug\callstack.hpp" />
+    <!-- driver -->
+    <ClInclude Include="device.hpp" />
+    <ClInclude Include="ioctl.hpp" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Inf Include="Animus.inf" />
+  </ItemGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

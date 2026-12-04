@@ -1,0 +1,40 @@
+; SPDX-License-Identifier: MIT
+; Hyper Animus - minimal software-only (non-PnP) kernel driver INF (Animus.sys).
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+DriverVer   =
+CatalogFile = Animus.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12 ; %windir%\System32\drivers
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+Animus.sys = 1
+
+[DefaultInstall.NTamd64]
+CopyFiles = Animus.CopyFiles
+
+[Animus.CopyFiles]
+Animus.sys
+
+[DefaultInstall.NTamd64.Services]
+AddService = Animus,0x00000002,Animus.Service
+
+[Animus.Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1 ; SERVICE_KERNEL_DRIVER
+StartType     = 3 ; SERVICE_DEMAND_START
+ErrorControl  = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary = %12%\Animus.sys
+
+[Strings]
+ManufacturerName = "Animus Project"
+DiskName         = "Animus Install Disk"
+ServiceName      = "Animus"
