@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use Hyper Animus in your work, please cite it."
+title: "Hyper Animus"
+abstract: >-
+  A dual vendor (Intel VT-x and AMD-V) Type 2 hypervisor and kernel debugger
+  for x64 bit Windows, shipped as a single driver with a user mode client
+  library and CLI.
+type: software
+authors:
+  - alias: one-eyed-queen
+# Update this to the URL of the repo you publish this under.
+repository-code: "https://github.com/one-eyed-queen/Hyper-Animus"
+license: MIT
+keywords:
+  - hypervisor
+  - windows
+  - kernel debugger
+  - intel vt-x
+  - amd-v
+  - ept
+  - npt

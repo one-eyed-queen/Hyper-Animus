@@ -1,0 +1,40 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Animus", "src\driver\Animus.vcxproj", "{481948EF-E6F0-47F8-B090-125250481F9F}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "AnimusDll", "src\dll\Animus.dll.vcxproj", "{B2C1F3A9-44E7-4D2B-9F18-0A7C3D8E5F61}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "AnimusCli", "src\dll\AnimusCli.vcxproj", "{7A3E1F2D-55C8-49B1-A62D-8D9F0C4E3B17}"
+EndProject
+
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{481948EF-E6F0-47F8-B090-125250481F9F}.Debug|x64.ActiveCfg = Debug|x64
+		{481948EF-E6F0-47F8-B090-125250481F9F}.Debug|x64.Build.0 = Debug|x64
+		{481948EF-E6F0-47F8-B090-125250481F9F}.Debug|x64.Deploy.0 = Debug|x64
+		{481948EF-E6F0-47F8-B090-125250481F9F}.Release|x64.ActiveCfg = Release|x64
+		{481948EF-E6F0-47F8-B090-125250481F9F}.Release|x64.Build.0 = Release|x64
+		{481948EF-E6F0-47F8-B090-125250481F9F}.Release|x64.Deploy.0 = Release|x64
+		{B2C1F3A9-44E7-4D2B-9F18-0A7C3D8E5F61}.Debug|x64.ActiveCfg = Debug|x64
+		{B2C1F3A9-44E7-4D2B-9F18-0A7C3D8E5F61}.Debug|x64.Build.0 = Debug|x64
+		{B2C1F3A9-44E7-4D2B-9F18-0A7C3D8E5F61}.Release|x64.ActiveCfg = Release|x64
+		{B2C1F3A9-44E7-4D2B-9F18-0A7C3D8E5F61}.Release|x64.Build.0 = Release|x64
+		{7A3E1F2D-55C8-49B1-A62D-8D9F0C4E3B17}.Debug|x64.ActiveCfg = Debug|x64
+		{7A3E1F2D-55C8-49B1-A62D-8D9F0C4E3B17}.Debug|x64.Build.0 = Debug|x64
+		{7A3E1F2D-55C8-49B1-A62D-8D9F0C4E3B17}.Release|x64.ActiveCfg = Release|x64
+		{7A3E1F2D-55C8-49B1-A62D-8D9F0C4E3B17}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {0156C2DF-8D39-44E0-BDDD-5BFE997BA959}
+	EndGlobalSection
+EndGlobal
