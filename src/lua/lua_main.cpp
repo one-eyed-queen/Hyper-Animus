@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 //
 // `AnimusLuaHost.exe <script.lua>` - runs one script, then, if it
-// registered an animus.on_stop callback, keeps the process alive and
-// drains Wait_For_Event into that callback via LuaEventLoop until
-// killed. If the script didn't register one, exits right after running
+// registered an animus.on_stop or animus.on_exit callback, keeps the
+// process alive and drains events into them via LuaEventLoop until
+// killed. If the script registered neither, exits right after running
 // it - there'd be nothing for the loop to deliver.
 //
 // The ordering here (Run_File fully returns before LuaEventLoop::Start
@@ -34,10 +34,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!animus::lua::Has_On_Stop_Callback())
+    if (!animus::lua::Has_On_Stop_Callback() && !animus::lua::Has_On_Exit_Callback())
         return 0;
 
-    printf("on_stop registered - watching for events, Ctrl+C to quit\n");
+    printf("callback registered - watching for events, Ctrl+C to quit\n");
     animus::lua::LuaEventLoop oLoop;
     oLoop.Start(oHost.Raw());
     for (;;) std::this_thread::sleep_for(std::chrono::hours(1));

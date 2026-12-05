@@ -45,9 +45,14 @@ violations for a policy decision. Targeted W^X not full HVCI.
   Tenet export is `rip=` lines only).
 - `src/lua/` - a LuaJIT host with real bindings (`log`, `ping`,
   `read_memory`, `write_memory`, `read_register`, `set_breakpoint`,
-  `clear_breakpoint`, `on_stop`) and a working event-loop thread
-  (`lua_event_loop.cpp`) that drains `Wait_For_Event` into the
-  registered `on_stop` callback. One callback slot, one script per
-  `AnimusLuaHost.exe` process - not the multi-plugin auto-discovery
-  the roadmap describes, that's TUI (Phase 3) territory. No
-  exit-trace or hook-violation callbacks yet (`on_exit`, `hook_page`).
+  `clear_breakpoint`, `on_stop`, `hook_page`, `unhook_page`,
+  `exit_trace_enable`, `on_exit`) and a working event-loop thread
+  (`lua_event_loop.cpp`) that drains both `Wait_For_Event` and
+  `Drain_Exit_Trace` into their registered callbacks. Hook violations
+  arrive as ordinary exit-trace entries, not a separate callback -
+  there's no driver-side plumbing that tags "this exit was a hook
+  violation" differently from any other exit, so the Lua side doesn't
+  pretend otherwise. One callback slot per event type, one script per
+  `AnimusLuaHost.exe` process - still not the multi-plugin
+  auto-discovery the roadmap describes. No `disasm`, `cpuid_filter`,
+  `msr_intercept`, or `process_track` bindings yet.

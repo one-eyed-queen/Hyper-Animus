@@ -20,6 +20,11 @@ namespace {
 // callback is the actual scope, not an arbitrary-plugin-count registry.
 int g_iOnStopRef = LUA_NOREF;
 
+// Same deal for animus.on_exit - one slot, fed by every drained exit
+// trace entry regardless of reason (EPT/NPT hook violations show up
+// here too, same ring, same reason field - see animus.hook_page).
+int g_iOnExitRef = LUA_NOREF;
+
 void Push_Hex_U64(lua_State* pState, u64 u64Value) {
     char acBuf[2 + 16 + 1];
     snprintf(acBuf, sizeof(acBuf), "0x%016llx", static_cast<unsigned long long>(u64Value));
@@ -45,6 +50,23 @@ u32 Bp_Len_From_Text(const char* pszText) {
     if (!strcmp(pszText, "4")) return ANIMUS_BP_LEN_4;
     if (!strcmp(pszText, "8")) return ANIMUS_BP_LEN_8;
     return 0xFFFFFFFFu;
+}
+
+// Same r/w/x-letters convention as animus_cli.cpp's Hook_Perms_From_Text
+// (duplicated for the same file-local-static reason as the bp helpers
+// above). 0xFF means "bad string", not "no permissions" - Hook_Add
+// with 0 perms is a real (if useless) thing to ask for.
+u8 Hook_Perms_From_Text(const char* pszText) {
+    u8 u8Perms = 0;
+    for (const char* p = pszText; *p; ++p) {
+        switch (*p) {
+        case 'r': u8Perms |= 1u; break;
+        case 'w': u8Perms |= 2u; break;
+        case 'x': u8Perms |= 4u; break;
+        default:  return 0xFFu;
+        }
+    }
+    return u8Perms;
 }
 
 int L_Log(lua_State* pState) {
@@ -105,7 +127,7 @@ int L_Read_Register(lua_State* pState) {
     }
     const auto& f = *reinterpret_cast<const debug::KtrapFrame*>(aBuf);
 
-    u64 u64Value;
+    u64 u64Value = 0;
     if      (!strcmp(pszName, "rax")) u64Value = f.Rax;
     else if (!strcmp(pszName, "rbx")) u64Value = f.Rbx;
     else if (!strcmp(pszName, "rcx")) u64Value = f.Rcx;
@@ -172,6 +194,48 @@ int L_On_Stop(lua_State* pState) {
     return 0;
 }
 
+// animus.hook_page(gpa, perms) -> bool. perms is "r"/"w"/"x" letters,
+// same as the CLI's `hook add` command. Violations arrive through
+// animus.on_exit, not a separate per-hook callback - see g_iOnExitRef.
+int L_Hook_Page(lua_State* pState) {
+    const u64 u64Gpa = static_cast<u64>(luaL_checknumber(pState, 1));
+    const u8 u8Perms = Hook_Perms_From_Text(luaL_checkstring(pState, 2));
+    if (u8Perms == 0xFFu) {
+        lua_pushboolean(pState, false);
+        return 1;
+    }
+    lua_pushboolean(pState, client::Hook_Add(u64Gpa, u8Perms) == client::Result::OK);
+    return 1;
+}
+
+int L_Unhook_Page(lua_State* pState) {
+    const u64 u64Gpa = static_cast<u64>(luaL_checknumber(pState, 1));
+    lua_pushboolean(pState, client::Hook_Del(u64Gpa) == client::Result::OK);
+    return 1;
+}
+
+// animus.exit_trace_enable(enabled, [pid]) -> bool. Must be called
+// before animus.on_exit will ever see anything - the driver doesn't
+// record exit trace entries at all until this is on. pid == 0 (or
+// omitted) means "all processes," same as the IOCTL's own default.
+int L_Exit_Trace_Enable(lua_State* pState) {
+    AnimusExitTraceSetIn oIn = {};
+    oIn.u32Enabled = lua_toboolean(pState, 1) ? 1u : 0u;
+    oIn.u64TargetPid = lua_gettop(pState) >= 2 ?
+        static_cast<u64>(luaL_checknumber(pState, 2)) : 0;
+    lua_pushboolean(pState, client::Set_Exit_Trace(oIn) == client::Result::OK);
+    return 1;
+}
+
+// animus.on_exit(function(tsc, rip, cr3, pid, core, vendor, reason) ... end)
+int L_On_Exit(lua_State* pState) {
+    luaL_checktype(pState, 1, LUA_TFUNCTION);
+    if (g_iOnExitRef != LUA_NOREF)
+        luaL_unref(pState, LUA_REGISTRYINDEX, g_iOnExitRef);
+    g_iOnExitRef = luaL_ref(pState, LUA_REGISTRYINDEX);
+    return 0;
+}
+
 } // namespace
 
 // Called only from the event-loop thread, and only after LuaHost's
@@ -193,6 +257,27 @@ void Invoke_On_Stop(lua_State* pState, u32 u32Reason, u64 u64Rip, u64 u64Cr3) {
 
 bool Has_On_Stop_Callback() { return g_iOnStopRef != LUA_NOREF; }
 
+// Same threading rule as Invoke_On_Stop - event-loop thread only, after
+// Run_File has returned.
+void Invoke_On_Exit(lua_State* pState, const AnimusExitTraceEntryOut& rEntry) {
+    if (g_iOnExitRef == LUA_NOREF) return;
+
+    lua_rawgeti(pState, LUA_REGISTRYINDEX, g_iOnExitRef);
+    Push_Hex_U64(pState, rEntry.u64Tsc);
+    Push_Hex_U64(pState, rEntry.u64Rip);
+    Push_Hex_U64(pState, rEntry.u64Cr3);
+    Push_Hex_U64(pState, rEntry.u64Pid);
+    lua_pushinteger(pState, static_cast<lua_Integer>(rEntry.u32CoreId));
+    lua_pushinteger(pState, static_cast<lua_Integer>(rEntry.u32Vendor));
+    lua_pushinteger(pState, static_cast<lua_Integer>(rEntry.u32Reason));
+    if (lua_pcall(pState, 7, 0, 0) != 0) {
+        printf("[lua] on_exit callback error: %s\n", lua_tostring(pState, -1));
+        lua_pop(pState, 1);
+    }
+}
+
+bool Has_On_Exit_Callback() { return g_iOnExitRef != LUA_NOREF; }
+
 void Register_Bindings(lua_State* pState) {
     lua_newtable(pState);
 
@@ -204,6 +289,10 @@ void Register_Bindings(lua_State* pState) {
     lua_pushcfunction(pState, L_Set_Breakpoint);  lua_setfield(pState, -2, "set_breakpoint");
     lua_pushcfunction(pState, L_Clear_Breakpoint);lua_setfield(pState, -2, "clear_breakpoint");
     lua_pushcfunction(pState, L_On_Stop);         lua_setfield(pState, -2, "on_stop");
+    lua_pushcfunction(pState, L_Hook_Page);       lua_setfield(pState, -2, "hook_page");
+    lua_pushcfunction(pState, L_Unhook_Page);     lua_setfield(pState, -2, "unhook_page");
+    lua_pushcfunction(pState, L_Exit_Trace_Enable);lua_setfield(pState, -2, "exit_trace_enable");
+    lua_pushcfunction(pState, L_On_Exit);         lua_setfield(pState, -2, "on_exit");
 
     lua_setglobal(pState, "animus");
 }

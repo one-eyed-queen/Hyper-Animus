@@ -22,9 +22,16 @@ void LuaEventLoop::Run(lua_State* pState) {
     // for the same Wait_For_Event call - not a protocol requirement,
     // just how fast Stop() can take effect.
     while (m_bRunning) {
-        AnimusWaitEventOut oOut = {};
-        if (client::Wait_For_Event(250, oOut) == client::Result::OK && !oOut.u32TimedOut)
-            Invoke_On_Stop(pState, oOut.u32Reason, oOut.u64Rip, oOut.u64Cr3);
+        AnimusWaitEventOut oStop = {};
+        if (client::Wait_For_Event(250, oStop) == client::Result::OK && !oStop.u32TimedOut)
+            Invoke_On_Stop(pState, oStop.u32Reason, oStop.u64Rip, oStop.u64Cr3);
+
+        if (!Has_On_Exit_Callback()) continue;
+        AnimusExitTraceDrainOut oDrain = {};
+        if (client::Drain_Exit_Trace(oDrain) == client::Result::OK) {
+            for (u32 i = 0; i < oDrain.u32Count; ++i)
+                Invoke_On_Exit(pState, oDrain.aEntries[i]);
+        }
     }
 }
 
