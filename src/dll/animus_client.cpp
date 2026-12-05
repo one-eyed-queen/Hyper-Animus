@@ -913,6 +913,11 @@ ANIMUS_API int Animus_List_Processes(AnimusProcessListOut* pOut) {
     return static_cast<int>(animus::client::Query_Process_List(*pOut));
 }
 
+ANIMUS_API int Animus_Drain_Process_Events(AnimusProcessEventDrainOut* pOut) {
+    if (!pOut) return static_cast<int>(animus::client::Result::BAD_REPLY);
+    return static_cast<int>(animus::client::Drain_Process_Events(*pOut));
+}
+
 ANIMUS_API int Animus_Run_SelfTest(u32 u32Mask, AnimusSelfTestOut* pOut) {
     if (!pOut) return static_cast<int>(animus::client::Result::BAD_REPLY);
     return static_cast<int>(animus::client::Run_SelfTest(u32Mask, *pOut));
@@ -1078,6 +1083,20 @@ Result Drain_Exit_Trace(AnimusExitTraceDrainOut& rOut, HANDLE hDevice) {
         return Result::WIN32_ERROR;
     DWORD dwRet = 0;
     const bool bOk = Send_Ioctl(h, ANIMUS_IOCTL_EXIT_TRACE_DRAIN,
+                                nullptr, 0, &rOut, sizeof(rOut), dwRet);
+    if (bOwned) CloseHandle(h);
+    if (!bOk)                  return Result::WIN32_ERROR;
+    if (dwRet < sizeof(rOut)) return Result::BAD_REPLY;
+    return Result::OK;
+}
+
+Result Drain_Process_Events(AnimusProcessEventDrainOut& rOut, HANDLE hDevice) {
+    bool bOwned = false;
+    HANDLE h = Resolve_Handle(hDevice, bOwned);
+    if (h == INVALID_HANDLE_VALUE)
+        return Result::WIN32_ERROR;
+    DWORD dwRet = 0;
+    const bool bOk = Send_Ioctl(h, ANIMUS_IOCTL_PROCESS_EVENTS_DRAIN,
                                 nullptr, 0, &rOut, sizeof(rOut), dwRet);
     if (bOwned) CloseHandle(h);
     if (!bOk)                  return Result::WIN32_ERROR;

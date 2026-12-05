@@ -95,6 +95,7 @@ Result Walk_Callstack(const AnimusWalkCallstackIn& rIn, AnimusWalkCallstackOut& 
 Result Set_Exit_Trace(const AnimusExitTraceSetIn& rIn, HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Drain_Exit_Trace(AnimusExitTraceDrainOut& rOut, HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Query_Exit_Trace(AnimusExitTraceStatsOut& rOut, HANDLE hDevice = INVALID_HANDLE_VALUE);
+Result Drain_Process_Events(AnimusProcessEventDrainOut& rOut, HANDLE hDevice = INVALID_HANDLE_VALUE);
 
 } // namespace animus::client
 
@@ -123,6 +124,7 @@ ANIMUS_API int  Animus_Verify_Idt(const AnimusIdtVerifyIn* pIn, AnimusIdtVerifyO
 ANIMUS_API int  Animus_Track_Process(u64 u64Pid);
 ANIMUS_API int  Animus_Untrack_Process(u64 u64Pid);
 ANIMUS_API int  Animus_List_Processes(AnimusProcessListOut* pOut);
+ANIMUS_API int  Animus_Drain_Process_Events(AnimusProcessEventDrainOut* pOut);
 ANIMUS_API int  Animus_Run_SelfTest(u32 u32Mask, AnimusSelfTestOut* pOut);
 ANIMUS_API int  Animus_Syscall_Hook_Enable();
 ANIMUS_API int  Animus_Syscall_Hook_Disable();

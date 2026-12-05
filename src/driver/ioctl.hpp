@@ -707,6 +707,26 @@ struct AnimusProcessListOut {
     AnimusProcessEntryOut aEntries[ANIMUS_PROCESS_LIST_MAX];
 };
 
+// ---- Process create/exit/image-load events (TUI auto-escalate) ---------------
+#define ANIMUS_IOCTL_PROCESS_EVENTS_DRAIN ANIMUS_IOCTL(0x8EF)
+#define ANIMUS_PROC_EVENT_CREATE          1
+#define ANIMUS_PROC_EVENT_EXIT            2
+#define ANIMUS_PROC_EVENT_IMAGE_LOAD      3
+#define ANIMUS_PROCESS_EVENT_MAX          64
+
+struct AnimusProcessEventOut {
+    u64 u64Pid;
+    u64 u64ParentPid;   // CREATE only; 0 otherwise
+    u32 u32Type;        // ANIMUS_PROC_EVENT_*
+    u32 bIsAnimusDll;   // IMAGE_LOAD only; 0 otherwise
+};
+
+struct AnimusProcessEventDrainOut {
+    u32 u32Count;
+    u32 _pad;
+    AnimusProcessEventOut aEntries[ANIMUS_PROCESS_EVENT_MAX];
+};
+
 // ---- Driver self-test ------------------------------------------------------------
 #define ANIMUS_IOCTL_SELFTEST   ANIMUS_IOCTL(0x8E8)
 #define ANIMUS_SELFTEST_DECODER    0x00000001

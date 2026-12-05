@@ -34,7 +34,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!animus::lua::Has_On_Stop_Callback() && !animus::lua::Has_On_Exit_Callback())
+    if (!animus::lua::Has_On_Stop_Callback(oHost.Raw()) &&
+        !animus::lua::Has_On_Exit_Callback(oHost.Raw()))
         return 0;
 
     printf("callback registered - watching for events, Ctrl+C to quit\n");

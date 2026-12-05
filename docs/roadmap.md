@@ -46,13 +46,37 @@ violations for a policy decision. Targeted W^X not full HVCI.
 - `src/lua/` - a LuaJIT host with real bindings (`log`, `ping`,
   `read_memory`, `write_memory`, `read_register`, `set_breakpoint`,
   `clear_breakpoint`, `on_stop`, `hook_page`, `unhook_page`,
-  `exit_trace_enable`, `on_exit`) and a working event-loop thread
-  (`lua_event_loop.cpp`) that drains both `Wait_For_Event` and
-  `Drain_Exit_Trace` into their registered callbacks. Hook violations
-  arrive as ordinary exit-trace entries, not a separate callback -
-  there's no driver-side plumbing that tags "this exit was a hook
-  violation" differently from any other exit, so the Lua side doesn't
-  pretend otherwise. One callback slot per event type, one script per
-  `AnimusLuaHost.exe` process - still not the multi-plugin
-  auto-discovery the roadmap describes. No `disasm`, `cpuid_filter`,
-  `msr_intercept`, or `process_track` bindings yet.
+  `exit_trace_enable`, `on_exit`, `cpuid_filter`, `msr_intercept`,
+  `process_track`, `process_untrack`, `process_list`) and a working
+  event-loop thread (`lua_event_loop.cpp`) that drains both
+  `Wait_For_Event` and `Drain_Exit_Trace` into their registered
+  callbacks. Hook violations arrive as ordinary exit-trace entries, not
+  a separate callback - there's no driver-side plumbing that tags "this
+  exit was a hook violation" differently from any other exit, so the
+  Lua side doesn't pretend otherwise. The on_stop/on_exit callback is
+  stored per-`lua_State` (a fixed registry key, not a C++ global)
+  specifically so more than one plugin can be loaded at once - see
+  `src/tui/` below. No `disasm` binding yet - needs vendoring Capstone.
+- `src/tui/` - `AnimusTui.exe`: probes elevation/HVCI/test-signing/
+  other-hypervisor-present, installs+starts the Animus service via the
+  real SCM APIs, then IOCTL_START. A real policy table
+  (`tui_policy.cpp`) backed by the existing `Track_Process`/
+  `Set_Exit_Trace` IOCTLs - but PASSTHROUGH is the only level with a
+  distinct real effect (nothing tracked); MONITOR/GUARD/FULL all
+  currently do the same thing (tracked + exit-traced), since GUARD's
+  W^X/IDT-guard and FULL's KVA-shadow/CI enforcement are Phase 4, not
+  built - the level is recorded and reported, not faking enforcement it
+  doesn't have. Real plugin load/unload via `src/lua/`'s LuaHost,
+  several at once (that's what motivated the on_stop/on_exit
+  per-`lua_State` fix above). Real auto-escalate via a new driver
+  module, `process_notify.cpp` (`PsSetCreateProcessNotifyRoutineEx` +
+  `PsSetLoadImageNotifyRoutine`, PASSIVE_LEVEL, a small ring the same
+  shape as the exit-trace one) - a tracked process loading Animus.dll
+  bumps it to FULL. Deliberately simplified: the "status bar/log
+  pane/layer overview" live console UI is plain sequential scroll-back
+  output instead - a raw-Console-API redraw loop has cursor/resize/
+  color edge cases this environment can't verify by actually running
+  it. The CLI's ~30 memory/register/breakpoint/hook/cpuid/msr commands
+  aren't duplicated into the TUI - run `AnimusCli.exe` alongside it for
+  those. Not in `Animus.sln` - see `CMakeLists.txt`'s comment on
+  `AnimusTui` for why.

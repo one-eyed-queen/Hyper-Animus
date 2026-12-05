@@ -61,3 +61,34 @@ add_executable(AnimusLuaHost
 target_include_directories(AnimusLuaHost PRIVATE deps/luajit/include)
 target_link_directories(AnimusLuaHost PRIVATE deps/luajit/lib)
 target_link_libraries(AnimusLuaHost PRIVATE lua51)
+
+# Also needs deps/luajit, same as AnimusLuaHost - tui_commands.cpp loads
+# plugins through the same LuaHost/LuaEventLoop. Not in Animus.sln: the
+# hand-maintained .vcxproj files build with ExceptionHandling=false and
+# use no STL at all (confirmed - animus_cli.cpp/animus_client.cpp use
+# neither); tui_commands.cpp/tui_policy.cpp use std::string/vector/map
+# throughout. Staying a premake/CMake-only target avoids both rewriting
+# this in C-style and quietly breaking that house convention.
+add_executable(AnimusTui
+    src/tui/tui_main.cpp
+    src/tui/tui_startup.cpp
+    src/tui/tui_startup.hpp
+    src/tui/tui_render.cpp
+    src/tui/tui_render.hpp
+    src/tui/tui_policy.cpp
+    src/tui/tui_policy.hpp
+    src/tui/tui_commands.cpp
+    src/tui/tui_commands.hpp
+    src/tui/tui_dll_inject.cpp
+    src/tui/tui_dll_inject.hpp
+    src/lua/lua_host.cpp
+    src/lua/lua_host.hpp
+    src/lua/lua_bindings.cpp
+    src/lua/lua_bindings.hpp
+    src/lua/lua_event_loop.cpp
+    src/lua/lua_event_loop.hpp
+    src/dll/animus_client.cpp
+)
+target_include_directories(AnimusTui PRIVATE deps/luajit/include)
+target_link_directories(AnimusTui PRIVATE deps/luajit/lib)
+target_link_libraries(AnimusTui PRIVATE lua51 advapi32)

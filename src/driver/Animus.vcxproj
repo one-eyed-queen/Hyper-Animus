@@ -64,6 +64,7 @@
     <!-- driver shell -->
     <ClCompile Include="driver.cpp" />
     <ClCompile Include="device.cpp" />
+    <ClCompile Include="process_notify.cpp" />
     <!-- shared -->
     <ClCompile Include="..\shared\status.cpp" />
     <!-- platform -->
@@ -181,6 +182,7 @@
     <!-- driver -->
     <ClInclude Include="device.hpp" />
     <ClInclude Include="ioctl.hpp" />
+    <ClInclude Include="process_notify.hpp" />
   </ItemGroup>
 
   <ItemGroup>

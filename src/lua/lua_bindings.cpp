@@ -14,16 +14,16 @@ namespace animus::lua {
 
 namespace {
 
-// ref into LUA_REGISTRYINDEX for the animus.on_stop callback, or
-// LUA_NOREF if none registered. One slot, not a per-reason table -
-// AnimusLuaHost runs one script at a time (see lua_main.cpp), so one
-// callback is the actual scope, not an arbitrary-plugin-count registry.
-int g_iOnStopRef = LUA_NOREF;
-
-// Same deal for animus.on_exit - one slot, fed by every drained exit
-// trace entry regardless of reason (EPT/NPT hook violations show up
-// here too, same ring, same reason field - see animus.hook_page).
-int g_iOnExitRef = LUA_NOREF;
+// The on_stop/on_exit callback is stored under a fixed key in the
+// *calling lua_State's own* LUA_REGISTRYINDEX table, not a C++ global -
+// every lua_State has its own independent registry, so this is
+// automatically per-script with zero extra bookkeeping. (An earlier
+// version of this file used a single global int ref instead, which
+// quietly broke the moment more than one lua_State existed - e.g. the
+// TUI's tui_commands.cpp loading several plugins at once, each with
+// its own LuaHost. Fixed before that landed, not after.)
+constexpr char ON_STOP_REGISTRY_KEY[] = "animus_on_stop";
+constexpr char ON_EXIT_REGISTRY_KEY[] = "animus_on_exit";
 
 void Push_Hex_U64(lua_State* pState, u64 u64Value) {
     char acBuf[2 + 16 + 1];
@@ -184,19 +184,18 @@ int L_Clear_Breakpoint(lua_State* pState) {
 
 // animus.on_stop(function(reason, rip, cr3) ... end) - registers the
 // callback the event loop (lua_event_loop.cpp) calls on every non-
-// timeout Wait_For_Event. Replaces any previously registered callback;
-// there is one slot, see g_iOnStopRef's comment.
+// timeout Wait_For_Event. Replaces any previously registered callback
+// for this script - see ON_STOP_REGISTRY_KEY's comment on why that's
+// per-lua_State, not process-wide.
 int L_On_Stop(lua_State* pState) {
     luaL_checktype(pState, 1, LUA_TFUNCTION);
-    if (g_iOnStopRef != LUA_NOREF)
-        luaL_unref(pState, LUA_REGISTRYINDEX, g_iOnStopRef);
-    g_iOnStopRef = luaL_ref(pState, LUA_REGISTRYINDEX);
+    lua_setfield(pState, LUA_REGISTRYINDEX, ON_STOP_REGISTRY_KEY);
     return 0;
 }
 
 // animus.hook_page(gpa, perms) -> bool. perms is "r"/"w"/"x" letters,
 // same as the CLI's `hook add` command. Violations arrive through
-// animus.on_exit, not a separate per-hook callback - see g_iOnExitRef.
+// animus.on_exit, not a separate per-hook callback.
 int L_Hook_Page(lua_State* pState) {
     const u64 u64Gpa = static_cast<u64>(luaL_checknumber(pState, 1));
     const u8 u8Perms = Hook_Perms_From_Text(luaL_checkstring(pState, 2));
@@ -230,10 +229,82 @@ int L_Exit_Trace_Enable(lua_State* pState) {
 // animus.on_exit(function(tsc, rip, cr3, pid, core, vendor, reason) ... end)
 int L_On_Exit(lua_State* pState) {
     luaL_checktype(pState, 1, LUA_TFUNCTION);
-    if (g_iOnExitRef != LUA_NOREF)
-        luaL_unref(pState, LUA_REGISTRYINDEX, g_iOnExitRef);
-    g_iOnExitRef = luaL_ref(pState, LUA_REGISTRYINDEX);
+    lua_setfield(pState, LUA_REGISTRYINDEX, ON_EXIT_REGISTRY_KEY);
     return 0;
+}
+
+// animus.cpuid_filter(leaf, subleaf, eax, ebx, ecx, edx, mask, [pid]) -> bool
+// mask is ANIMUS_CPUID_MASK_* bits - animus.MASK_EAX etc below.
+int L_Cpuid_Filter(lua_State* pState) {
+    AnimusCpuidFilterIn oIn = {};
+    oIn.u32Leaf    = static_cast<u32>(luaL_checkinteger(pState, 1));
+    oIn.u32Subleaf = static_cast<u32>(luaL_checkinteger(pState, 2));
+    oIn.u32Eax     = static_cast<u32>(luaL_checkinteger(pState, 3));
+    oIn.u32Ebx     = static_cast<u32>(luaL_checkinteger(pState, 4));
+    oIn.u32Ecx     = static_cast<u32>(luaL_checkinteger(pState, 5));
+    oIn.u32Edx     = static_cast<u32>(luaL_checkinteger(pState, 6));
+    oIn.u32Mask    = static_cast<u32>(luaL_checkinteger(pState, 7));
+    if (lua_gettop(pState) >= 8)
+        oIn.u64TargetPid = static_cast<u64>(luaL_checknumber(pState, 8));
+
+    lua_pushboolean(pState, client::Cpuid_Filter(oIn) == client::Result::OK);
+    return 1;
+}
+
+// animus.msr_intercept(msr, type, [clear]) -> bool. type: "read"|"write"|"both".
+// Same vocabulary as the CLI's `msr` command.
+int L_Msr_Intercept(lua_State* pState) {
+    const u32 u32Msr = static_cast<u32>(luaL_checkinteger(pState, 1));
+    const char* pszType = luaL_checkstring(pState, 2);
+
+    u32 u32Flags = 0;
+    if      (!strcmp(pszType, "read"))  u32Flags = ANIMUS_MSR_READ;
+    else if (!strcmp(pszType, "write")) u32Flags = ANIMUS_MSR_WRITE;
+    else if (!strcmp(pszType, "both"))  u32Flags = ANIMUS_MSR_READ | ANIMUS_MSR_WRITE;
+    else {
+        lua_pushboolean(pState, false);
+        return 1;
+    }
+    if (lua_gettop(pState) >= 3 && lua_toboolean(pState, 3))
+        u32Flags |= ANIMUS_MSR_CLEAR;
+
+    lua_pushboolean(pState, client::Msr_Intercept(u32Msr, u32Flags) == client::Result::OK);
+    return 1;
+}
+
+// animus.process_track(pid) / process_untrack(pid) -> bool. Wraps the
+// PID<->CR3 resolver (core/process/process_track.hpp) - already had a
+// client:: wrapper (Track_Process/Untrack_Process) before this file
+// existed, just never a Lua binding.
+int L_Process_Track(lua_State* pState) {
+    const u64 u64Pid = static_cast<u64>(luaL_checknumber(pState, 1));
+    lua_pushboolean(pState, client::Track_Process(u64Pid) == client::Result::OK);
+    return 1;
+}
+
+int L_Process_Untrack(lua_State* pState) {
+    const u64 u64Pid = static_cast<u64>(luaL_checknumber(pState, 1));
+    lua_pushboolean(pState, client::Untrack_Process(u64Pid) == client::Result::OK);
+    return 1;
+}
+
+// animus.process_list() -> array of {pid=, cr3=, resolved=} tables.
+int L_Process_List(lua_State* pState) {
+    AnimusProcessListOut oOut = {};
+    if (client::Query_Process_List(oOut) != client::Result::OK) {
+        lua_pushnil(pState);
+        return 1;
+    }
+    lua_newtable(pState);
+    for (u32 i = 0; i < oOut.u32Count; ++i) {
+        lua_newtable(pState);
+        Push_Hex_U64(pState, oOut.aEntries[i].u64Pid);  lua_setfield(pState, -2, "pid");
+        Push_Hex_U64(pState, oOut.aEntries[i].u64Cr3);  lua_setfield(pState, -2, "cr3");
+        lua_pushboolean(pState, oOut.aEntries[i].u32Resolved != 0);
+        lua_setfield(pState, -2, "resolved");
+        lua_rawseti(pState, -2, i + 1);
+    }
+    return 1;
 }
 
 } // namespace
@@ -243,9 +314,11 @@ int L_On_Exit(lua_State* pState) {
 // comment on why that ordering makes this the sole thread touching
 // pState from this point on.
 void Invoke_On_Stop(lua_State* pState, u32 u32Reason, u64 u64Rip, u64 u64Cr3) {
-    if (g_iOnStopRef == LUA_NOREF) return;
-
-    lua_rawgeti(pState, LUA_REGISTRYINDEX, g_iOnStopRef);
+    lua_getfield(pState, LUA_REGISTRYINDEX, ON_STOP_REGISTRY_KEY);
+    if (!lua_isfunction(pState, -1)) {
+        lua_pop(pState, 1);
+        return;
+    }
     lua_pushinteger(pState, static_cast<lua_Integer>(u32Reason));
     Push_Hex_U64(pState, u64Rip);
     Push_Hex_U64(pState, u64Cr3);
@@ -255,14 +328,21 @@ void Invoke_On_Stop(lua_State* pState, u32 u32Reason, u64 u64Rip, u64 u64Cr3) {
     }
 }
 
-bool Has_On_Stop_Callback() { return g_iOnStopRef != LUA_NOREF; }
+bool Has_On_Stop_Callback(lua_State* pState) {
+    lua_getfield(pState, LUA_REGISTRYINDEX, ON_STOP_REGISTRY_KEY);
+    const bool bHas = lua_isfunction(pState, -1);
+    lua_pop(pState, 1);
+    return bHas;
+}
 
 // Same threading rule as Invoke_On_Stop - event-loop thread only, after
 // Run_File has returned.
 void Invoke_On_Exit(lua_State* pState, const AnimusExitTraceEntryOut& rEntry) {
-    if (g_iOnExitRef == LUA_NOREF) return;
-
-    lua_rawgeti(pState, LUA_REGISTRYINDEX, g_iOnExitRef);
+    lua_getfield(pState, LUA_REGISTRYINDEX, ON_EXIT_REGISTRY_KEY);
+    if (!lua_isfunction(pState, -1)) {
+        lua_pop(pState, 1);
+        return;
+    }
     Push_Hex_U64(pState, rEntry.u64Tsc);
     Push_Hex_U64(pState, rEntry.u64Rip);
     Push_Hex_U64(pState, rEntry.u64Cr3);
@@ -276,7 +356,12 @@ void Invoke_On_Exit(lua_State* pState, const AnimusExitTraceEntryOut& rEntry) {
     }
 }
 
-bool Has_On_Exit_Callback() { return g_iOnExitRef != LUA_NOREF; }
+bool Has_On_Exit_Callback(lua_State* pState) {
+    lua_getfield(pState, LUA_REGISTRYINDEX, ON_EXIT_REGISTRY_KEY);
+    const bool bHas = lua_isfunction(pState, -1);
+    lua_pop(pState, 1);
+    return bHas;
+}
 
 void Register_Bindings(lua_State* pState) {
     lua_newtable(pState);
@@ -293,6 +378,16 @@ void Register_Bindings(lua_State* pState) {
     lua_pushcfunction(pState, L_Unhook_Page);     lua_setfield(pState, -2, "unhook_page");
     lua_pushcfunction(pState, L_Exit_Trace_Enable);lua_setfield(pState, -2, "exit_trace_enable");
     lua_pushcfunction(pState, L_On_Exit);         lua_setfield(pState, -2, "on_exit");
+    lua_pushcfunction(pState, L_Cpuid_Filter);    lua_setfield(pState, -2, "cpuid_filter");
+    lua_pushcfunction(pState, L_Msr_Intercept);   lua_setfield(pState, -2, "msr_intercept");
+    lua_pushcfunction(pState, L_Process_Track);   lua_setfield(pState, -2, "process_track");
+    lua_pushcfunction(pState, L_Process_Untrack); lua_setfield(pState, -2, "process_untrack");
+    lua_pushcfunction(pState, L_Process_List);    lua_setfield(pState, -2, "process_list");
+
+    lua_pushinteger(pState, ANIMUS_CPUID_MASK_EAX); lua_setfield(pState, -2, "MASK_EAX");
+    lua_pushinteger(pState, ANIMUS_CPUID_MASK_EBX); lua_setfield(pState, -2, "MASK_EBX");
+    lua_pushinteger(pState, ANIMUS_CPUID_MASK_ECX); lua_setfield(pState, -2, "MASK_ECX");
+    lua_pushinteger(pState, ANIMUS_CPUID_MASK_EDX); lua_setfield(pState, -2, "MASK_EDX");
 
     lua_setglobal(pState, "animus");
 }

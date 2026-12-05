@@ -31,10 +31,10 @@ checks (delimiter balance, backend ordering) on any machine.
 
 The driver itself (Animus.sys) only builds via VS + WDK - see
 `src/driver/Animus.vcxproj`. The user-mode pieces (DLL, CLI, the GDB
-stub, trace tools) also build via `premake5 vs2022` (or `vs2019`/
-`vs2026`, whichever your premake5 supports) or plain CMake
-(`CMakeLists.txt` at the repo root) if you'd rather not touch the WDK
-for those.
+stub, trace tools, the Lua plugin host, the TUI launcher) also build via
+`premake5 vs2022` (or `vs2019`/`vs2026`, whichever your premake5
+supports) or plain CMake (`CMakeLists.txt` at the repo root) if you'd
+rather not touch the WDK for those.
 
 ## 2. Get the test machine ready
 

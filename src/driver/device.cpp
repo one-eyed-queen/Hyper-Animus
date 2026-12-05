@@ -25,6 +25,7 @@
 #include "../core/process/process_track.hpp"
 #include "../core/spoof/timing_jitter.hpp"
 #include "../core/selftest/hw_validate.hpp"
+#include "process_notify.hpp"
 
 #include <ntstrsafe.h>
 #include <wdmsec.h>
@@ -822,6 +823,23 @@ NTSTATUS On_Device_Control(PDEVICE_OBJECT pDevice, PIRP pIrp) {
         const auto oIn = *static_cast<const AnimusProcessTrackIn*>(pBuf);
         if (process::Process_Track().Untrack(oIn.u64Pid) != Status::OK)
             eNt = STATUS_INVALID_PARAMETER;
+        break;
+    }
+
+    // ---- PROCESS_EVENTS_DRAIN: create/exit/image-load events, for the TUI's --
+    // auto-escalate feature. No staging buffer needed unlike exit-trace drain -
+    // AnimusProcessEventOut is ProcessNotify's own ring entry type too, so
+    // Drain() writes straight into the IOCTL output buffer.
+    case ANIMUS_IOCTL_PROCESS_EVENTS_DRAIN: {
+        if (ulOutLen < sizeof(AnimusProcessEventDrainOut)) {
+            eNt = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        auto* pOut = static_cast<AnimusProcessEventDrainOut*>(pBuf);
+        RtlZeroMemory(pOut, sizeof(*pOut));
+        pOut->u32Count = Process_Notify().Drain(pOut->aEntries,
+                                               ANIMUS_PROCESS_EVENT_MAX);
+        ulWritten = sizeof(AnimusProcessEventDrainOut);
         break;
     }
 

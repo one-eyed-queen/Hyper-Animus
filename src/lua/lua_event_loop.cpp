@@ -26,7 +26,7 @@ void LuaEventLoop::Run(lua_State* pState) {
         if (client::Wait_For_Event(250, oStop) == client::Result::OK && !oStop.u32TimedOut)
             Invoke_On_Stop(pState, oStop.u32Reason, oStop.u64Rip, oStop.u64Cr3);
 
-        if (!Has_On_Exit_Callback()) continue;
+        if (!Has_On_Exit_Callback(pState)) continue;
         AnimusExitTraceDrainOut oDrain = {};
         if (client::Drain_Exit_Trace(oDrain) == client::Result::OK) {
             for (u32 i = 0; i < oDrain.u32Count; ++i)

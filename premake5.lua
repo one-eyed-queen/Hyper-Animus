@@ -87,3 +87,34 @@ project "AnimusLuaHost"
     includedirs { "deps/luajit/include" }
     libdirs { "deps/luajit/lib" }
     links { "lua51" }
+
+-- Also needs deps/luajit - tui_commands.cpp loads plugins through the
+-- same LuaHost/LuaEventLoop as AnimusLuaHost. Not in Animus.sln, same
+-- reasoning as AnimusGdbStub/AnimusLuaHost: the hand-maintained .vcxproj
+-- files all build with ExceptionHandling=false and avoid the STL
+-- entirely (confirmed - animus_cli.cpp/animus_client.cpp use neither);
+-- tui_commands.cpp/tui_policy.cpp use std::string/vector/map/unique_ptr
+-- throughout, which doesn't fit that convention. Rather than either
+-- rewrite this in C-style to force it into Animus.sln, or quietly break
+-- the house convention there, it stays a premake/CMake-only target like
+-- the rest of this session's additions.
+project "AnimusTui"
+    kind "ConsoleApp"
+    language "C++"
+    location "build/AnimusTui"
+    targetdir "build/bin/%{cfg.buildcfg}"
+    files {
+        "src/tui/tui_main.cpp",
+        "src/tui/tui_startup.cpp", "src/tui/tui_startup.hpp",
+        "src/tui/tui_render.cpp", "src/tui/tui_render.hpp",
+        "src/tui/tui_policy.cpp", "src/tui/tui_policy.hpp",
+        "src/tui/tui_commands.cpp", "src/tui/tui_commands.hpp",
+        "src/tui/tui_dll_inject.cpp", "src/tui/tui_dll_inject.hpp",
+        "src/lua/lua_host.cpp", "src/lua/lua_host.hpp",
+        "src/lua/lua_bindings.cpp", "src/lua/lua_bindings.hpp",
+        "src/lua/lua_event_loop.cpp", "src/lua/lua_event_loop.hpp",
+        "src/dll/animus_client.cpp",
+    }
+    includedirs { "deps/luajit/include" }
+    libdirs { "deps/luajit/lib" }
+    links { "lua51", "advapi32" }

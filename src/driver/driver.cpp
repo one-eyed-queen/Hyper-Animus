@@ -7,6 +7,7 @@
 #include <ntddk.h>
 
 #include "device.hpp"
+#include "process_notify.hpp"
 #include "../core/hypervisor.hpp"
 #include "../core/backend/virtualization.hpp"
 #include "../platform/codex/codex.hpp"
@@ -60,6 +61,7 @@ static void Power_Callback(PVOID, PVOID pvArg1, PVOID pvArg2) {
 
 static void Driver_Unload(PDRIVER_OBJECT pDriver) {
     ANIMUS_TRACE_FN();
+    animus::driver::Process_Notify().Destroy();
     if (g_bBugCheckCbRegistered) {
         KeDeregisterBugCheckCallback(&g_oBugCheckCallbackRecord);
         g_bBugCheckCbRegistered = false;
@@ -113,6 +115,9 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT pDriver, PUNICODE_STRING pRegistr
         reinterpret_cast<PUCHAR>(const_cast<char*>("Animus")));
     if (!g_bBugCheckCbRegistered)
         ANIMUS_WARN("KeRegisterBugCheckCallback failed; BSOD failsafe disabled");
+
+    if (animus::driver::Process_Notify().Init() != animus::Status::OK)
+        ANIMUS_WARN("ProcessNotify::Init failed; TUI auto-escalate disabled");
 
     const animus::Status eStatus = animus::Yggdrasil().Init();
     if (eStatus != animus::Status::OK) {
