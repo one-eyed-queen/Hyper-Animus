@@ -3,6 +3,7 @@
 #include "../process/process_track.hpp"
 #include "../../platform/memory/memory_mapper.hpp"
 #include "../../platform/codex/codex.hpp"
+#include "../../platform/irql_guard.hpp"
 
 namespace animus::emulate {
 
@@ -60,6 +61,14 @@ void AfterScrub::Arm(Vcpu& rVcpu, const AfterScrubPending& rPending) {
     rP.u64Tid       = rPending.u64Tid;
     rP.u32CoreId    = rPending.u32CoreId;
 
+    // See platform/irql_guard.hpp. The per-VCPU arm state above is already
+    // set either way - only this stats counter is skipped.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("after_scrub: skipping arm-counter update - host IRQL above DISPATCH_LEVEL");
+        return;
+    }
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_oLock, &oldIrql);
     ++m_u64Arms;
@@ -81,6 +90,15 @@ Status AfterScrub::Scrub(Vcpu& rVcpu) {
     // Consume the pending context either way: the #DB already fired for it,
     // so the outcome is now ours to record.
     rVcpu.oAfterScrub = AfterScrubPending();
+
+    // See platform/irql_guard.hpp. This syscall return goes un-scrubbed -
+    // same "drop" outcome the thread-mismatch/no-class-match paths below
+    // already report via Status::OK.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("after_scrub: skipping scrub - host IRQL above DISPATCH_LEVEL");
+        return Status::OK;
+    }
 
     if (oPending.u64Tid != reinterpret_cast<u64>(PsGetCurrentThreadId())) {
         KIRQL oldIrql;

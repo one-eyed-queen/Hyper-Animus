@@ -1063,6 +1063,19 @@ public:
         return bFound;
     }
 
+    // BSOD failsafe, this processor only (see IVirtualization::
+    // Emergency_Devirtualize). Not Disable_On_Cpu: that does a cooperative
+    // Asm_Vmcall() round-trip and Pool_Alloc/Free, neither safe mid-crash.
+    void Emergency_Devirtualize() override {
+        if (!(cpu::Read_Cr4() & CR4_VMXE))
+            return;
+
+        // Best-effort - if VMXE is set but we're not really in VMX root
+        // operation, this faults. Accepted risk in an already-fatal path.
+        __vmx_off();
+        cpu::Write_Cr4(cpu::Read_Cr4() & ~CR4_VMXE);
+    }
+
 private:
     // Upserts (adds, or updates in place if u16Port is already present)
     // one entry in the persistent I/O port override table. Caller must

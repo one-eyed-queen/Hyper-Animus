@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "serial_log.hpp"
 #include "../../platform/codex/codex.hpp"
+#include "../../platform/irql_guard.hpp"
 
 namespace animus::serial {
 
@@ -110,6 +111,16 @@ void SerialLog::Write(const char* pszText, u32 u32Len) {
         }
         Port_Out(oCfg.u16PortBase + UART_DATA,
                  static_cast<u8>(pszText[i]));
+    }
+
+    // See platform/irql_guard.hpp. Write() is codex::Emit's serial mirror,
+    // so this can run above DISPATCH_LEVEL - only the trailing stats
+    // counter below is skipped; the raw UART I/O above already happened.
+    // No ANIMUS_ERR here like the other guards: that routes back through
+    // codex::Emit into this same mirror - unbounded recursion.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        return;
     }
 
     KIRQL oldIrql = KeGetCurrentIrql();

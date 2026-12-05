@@ -62,6 +62,13 @@ public:
     // Read current permissions of a 4KB page. Returns 0 if large or unmapped.
     virtual u8 Get_Permissions(Paddr paGpa) const = 0;
 
+    // True when this SLAT format can express R=0,X=1. EPT's bits are
+    // independent, so Intel can. NPT's long-mode page tables have no
+    // separate read bit - Present always implies readable, so AMD is
+    // false unconditionally (not gated on a guessed CPUID bit - no
+    // verified capability changes this). See HookEntry::bAmdNxFallback.
+    virtual bool Has_Execute_Only() const = 0;
+
 private:
     volatile LONG m_lInvalidateGen = 0;
 };

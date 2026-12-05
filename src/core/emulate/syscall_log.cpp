@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "syscall_log.hpp"
 #include "../../platform/memory/pool.hpp"
+#include "../../platform/codex/codex.hpp"
+#include "../../platform/irql_guard.hpp"
 
 namespace animus::emulate {
 
@@ -29,6 +31,14 @@ void SyscallLog::Destroy() {
 }
 
 void SyscallLog::Record(const SyscallLogEntry& rEntry) {
+    // See platform/irql_guard.hpp. Drop this record - same outcome as the
+    // ring-full branch below.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("syscall_log: skipping record - host IRQL above DISPATCH_LEVEL");
+        return;
+    }
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_oLock, &oldIrql);
 

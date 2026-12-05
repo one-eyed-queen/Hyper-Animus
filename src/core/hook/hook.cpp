@@ -6,6 +6,7 @@
 #include "../../platform/memory/memory_mapper.hpp"
 #include "../../platform/smp/smp.hpp"
 #include "../hypercall/hypercall.hpp"
+#include "../../platform/irql_guard.hpp"
 
 namespace animus::hook {
 
@@ -246,7 +247,15 @@ Status HookManager::Add_Shadow_Hook(Paddr paTarget, const void* pHookContent,
         return Status::OUT_OF_MEMORY;
     }
 
-    Status e = m_pSlat->Map_Page_Perm(paAligned, paHook, SLAT_PERM_EXECUTE);
+    // Intel: execute-only steady state on the hooked page. AMD can't
+    // express execute-only (ISlat::Has_Execute_Only), so it's inverted -
+    // clean page steady state, hooked page swapped in only for one
+    // single-stepped execute fault (Handle_Violation/Handle_Mtf_Restore).
+    const bool bAmdFallback = !m_pSlat->Has_Execute_Only();
+    const Paddr paSteadyTarget  = bAmdFallback ? paOrig : paHook;
+    const u8    u8SteadyPerms   = bAmdFallback ? SLAT_PERM_RW : SLAT_PERM_EXECUTE;
+
+    Status e = m_pSlat->Map_Page_Perm(paAligned, paSteadyTarget, u8SteadyPerms);
     if (e != Status::OK) {
         KeReleaseSpinLock(&m_oLock, oldIrql);
         mem::Contiguous_Free(pOrigVa);
@@ -257,13 +266,14 @@ Status HookManager::Add_Shadow_Hook(Paddr paTarget, const void* pHookContent,
     HookEntry& rEntry = (iFree != ~0u) ? m_aHooks[iFree] : m_aHooks[m_u32Count++];
     rEntry.paPage          = paAligned;
     rEntry.eOriginalPerms  = PERM_RWX;
-    rEntry.eCurrentPerms   = PERM_EXECUTE;
+    rEntry.eCurrentPerms   = bAmdFallback ? PERM_RW : PERM_EXECUTE;
     rEntry.paOriginalPage  = paOrig;
     rEntry.paHookedPage    = paHook;
     rEntry.pOriginalVa     = pOrigVa;
     rEntry.pHookedVa       = pHookVa;
     rEntry.bActive         = true;
     rEntry.bShadowed       = true;
+    rEntry.bAmdNxFallback  = bAmdFallback;
     rEntry.bNeedsMtf       = false;
     rEntry.bRestoreFailed  = false;
     rEntry.pfnPageHandler  = nullptr;
@@ -359,7 +369,40 @@ Status HookManager::Remove_Hook(Paddr paTarget) {
     // only reachable from the IOCTL path, which runs at PASSIVE_LEVEL - the
     // in-guest VMCALL unhook path (HC_UNHOOK_PAGE) is disabled precisely
     // because it can't satisfy that (see hypercall.hpp).
-    smp::Broadcast_Dpc(Dpc_Flush_Slat, nullptr, nullptr);
+    //
+    // aResults used to be nullptr: Broadcast_Dpc still blocked for every LP,
+    // but a LP whose flush came back Status::FAILED was indistinguishable
+    // from one that actually flushed, so the free happened anyway. Real
+    // per-LP array, checked before anything gets freed.
+    const u32 u32Lps = smp::Get_Lp_Count();
+    Status* aFlushResults = static_cast<Status*>(
+        mem::Pool_Alloc(sizeof(Status) * u32Lps));
+
+    smp::Broadcast_Dpc(Dpc_Flush_Slat, nullptr, aFlushResults);
+
+    bool bAllFlushed = (aFlushResults != nullptr);
+    if (aFlushResults) {
+        for (u32 i = 0; i < u32Lps; ++i) {
+            if (aFlushResults[i] != Status::OK) {
+                bAllFlushed = false;
+                ANIMUS_ERR("hook: LP %u failed to flush SLAT translation "
+                           "for GPA 0x%llx", i, paAligned);
+            }
+        }
+        mem::Pool_Free(aFlushResults);
+    } else {
+        ANIMUS_ERR("hook: could not allocate flush-result array for GPA "
+                   "0x%llx; treating every LP as unconfirmed", paAligned);
+    }
+
+    if (!bAllFlushed) {
+        // At least one LP unconfirmed - freeing now risks a use-after-free
+        // on a stale cached translation. Leak instead; the entry's already
+        // tombstoned and back to RWX, so this is just the two shadow pages.
+        ANIMUS_ERR("hook: leaking shadow pages for GPA 0x%llx - SLAT flush "
+                   "not confirmed on every LP", paAligned);
+        return Status::FAILED;
+    }
 
     mem::Contiguous_Free(pFreeOrig);
     mem::Contiguous_Free(pFreeHook);
@@ -370,6 +413,15 @@ Status HookManager::Remove_Hook(Paddr paTarget) {
 
 bool HookManager::Handle_Violation(const ViolationInfo& rInfo, Vcpu& rVcpu) {
     const Paddr paAligned = rInfo.paFault & ~0xFFFull;
+
+    // See platform/irql_guard.hpp. Report "not ours" - the backend's
+    // unhandled-violation path devirtualizes cleanly instead.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("hook: skipping violation handling at GPA 0x%llx - "
+                   "host IRQL above DISPATCH_LEVEL", paAligned);
+        return false;
+    }
 
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_oLock, &oldIrql);
@@ -391,6 +443,39 @@ bool HookManager::Handle_Violation(const ViolationInfo& rInfo, Vcpu& rVcpu) {
     // hook is removed and, if wanted, re-added fresh.
     if (rEntry.bRestoreFailed) {
         rVcpu.bPendingGpInject = true;
+        KeReleaseSpinLock(&m_oLock, oldIrql);
+        return true;
+    }
+
+    if (rEntry.bShadowed && rEntry.bAmdNxFallback) {
+        // Inverted AMD scheme (see Add_Shadow_Hook). Execute fault = the
+        // hook trigger, swap to the hooked page for one single-stepped
+        // instruction. R/W fault here means one landed mid-window; swap
+        // straight back to clean without arming a fresh single-step.
+        const bool    bTrigger   = rInfo.bExecute;
+        const Paddr   paTarget   = bTrigger ? rEntry.paHookedPage : rEntry.paOriginalPage;
+        const u8      u8Perms    = bTrigger ? SLAT_PERM_RX : SLAT_PERM_RW;
+        const Status  eMap       = m_pSlat->Map_Page_Perm(paAligned, paTarget, u8Perms);
+        if (eMap != Status::OK) {
+            rVcpu.bPendingGpInject = true;
+            KeReleaseSpinLock(&m_oLock, oldIrql);
+            ANIMUS_ERR("hook: AMD NX-fallback map failed at GPA 0x%llx (status=%s)",
+                       paAligned, Status_Name(eMap));
+            return true;
+        }
+        // Local flush plus generation bump - see the shadow R/W branch below.
+        m_pSlat->Request_Invalidate();
+        m_pSlat->Invalidate();
+        if (bTrigger) {
+            rEntry.bNeedsMtf = true;
+            rVcpu.u32MtfPending = iIdx;
+            rVcpu.u32MtfPendingGen = rEntry.u32Generation;
+            ANIMUS_DEBUG("hook: AMD NX-fallback execute fault at GPA 0x%llx RIP=0x%llx",
+                      paAligned, rInfo.u64Rip);
+        } else {
+            ANIMUS_DEBUG("hook: AMD NX-fallback R/W fault at GPA 0x%llx (mid-window)",
+                      paAligned);
+        }
         KeReleaseSpinLock(&m_oLock, oldIrql);
         return true;
     }
@@ -520,6 +605,14 @@ bool HookManager::Handle_Violation(const ViolationInfo& rInfo, Vcpu& rVcpu) {
 }
 
 bool HookManager::Handle_Mtf_Restore(Vcpu& rVcpu) {
+    // See platform/irql_guard.hpp. Skip leaves u32MtfPending armed - a
+    // later #DB at a safe IRQL completes the restore then.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("hook: skipping MTF restore - host IRQL above DISPATCH_LEVEL");
+        return false;
+    }
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_oLock, &oldIrql);
 
@@ -540,7 +633,11 @@ bool HookManager::Handle_Mtf_Restore(Vcpu& rVcpu) {
     }
 
     Status eRestore;
-    if (rEntry.bShadowed) {
+    if (rEntry.bShadowed && rEntry.bAmdNxFallback) {
+        // Inverted AMD scheme: restore to clean, non-executable.
+        eRestore = m_pSlat->Map_Page_Perm(rEntry.paPage, rEntry.paOriginalPage,
+                                          SLAT_PERM_RW);
+    } else if (rEntry.bShadowed) {
         eRestore = m_pSlat->Map_Page_Perm(rEntry.paPage, rEntry.paHookedPage,
                                           SLAT_PERM_EXECUTE);
     } else {

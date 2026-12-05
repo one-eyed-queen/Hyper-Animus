@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "exit_trace.hpp"
 #include "../process/process_track.hpp"
+#include "../../platform/codex/codex.hpp"
+#include "../../platform/irql_guard.hpp"
 
 namespace animus::trace {
 
@@ -60,6 +62,14 @@ void ExitTrace::Record(u16 u16Vendor, u32 u32Reason, u64 u64Rip,
     oEntry.u32CoreId   = KeGetCurrentProcessorNumber();
     oEntry.u16Vendor   = u16Vendor;
     oEntry.u32Reason   = u32Reason;
+
+    // See platform/irql_guard.hpp. Drop this record - same outcome as the
+    // ring-full path below.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("exit_trace: skipping record - host IRQL above DISPATCH_LEVEL");
+        return;
+    }
 
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_oLock, &oldIrql);

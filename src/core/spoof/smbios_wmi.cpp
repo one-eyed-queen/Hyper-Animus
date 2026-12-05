@@ -3,6 +3,7 @@
 #include "../process/process_track.hpp"
 #include "../../platform/memory/memory_mapper.hpp"
 #include "../../platform/codex/codex.hpp"
+#include "../../platform/irql_guard.hpp"
 
 namespace animus::spoof {
 
@@ -234,6 +235,14 @@ Status SmbiosWmi::Arm_Hardware_Identity(u64 u64Cr3, u64 u64Pid) {
     // sites with the other optional layers.
     (void)u64Cr3;
     (void)u64Pid;
+
+    // See platform/irql_guard.hpp. Leaves the one-shot unarmed for one
+    // more exit; a later, safe-IRQL CPUID exit still applies the patch.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("smbioswmi: skipping hardware-identity arm - host IRQL above DISPATCH_LEVEL");
+        return Status::FAILED;
+    }
 
     SmbiosWmiConfig oCfg;
     KeAcquireSpinLockAtDpcLevel(&m_oLock);

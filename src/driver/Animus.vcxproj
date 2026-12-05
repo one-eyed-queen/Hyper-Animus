@@ -69,6 +69,7 @@
     <!-- platform -->
     <ClCompile Include="..\platform\codex\codex.cpp" />
     <ClCompile Include="..\platform\smp\smp.cpp" />
+    <ClCompile Include="..\platform\irql_guard.cpp" />
     <ClCompile Include="..\core\serial\serial_log.cpp" />
     <ClCompile Include="..\core\script\expr.cpp" />
     <ClCompile Include="..\core\disasm\insn.cpp" />
@@ -98,6 +99,8 @@
     <ClCompile Include="..\core\spoof\shapeshift.cpp" />
     <ClCompile Include="..\core\spoof\timing_jitter.cpp" />
     <ClCompile Include="..\core\spoof\smbios_wmi.cpp" />
+    <!-- core: selftest -->
+    <ClCompile Include="..\core\selftest\hw_validate.cpp" />
   </ItemGroup>
 
   <ItemGroup>
@@ -130,6 +133,7 @@
     <ClInclude Include="..\platform\memory\memory_mapper.hpp" />
     <ClInclude Include="..\platform\memory\guest_va.hpp" />
     <ClInclude Include="..\platform\smp\smp.hpp" />
+    <ClInclude Include="..\platform\irql_guard.hpp" />
     <ClInclude Include="..\platform\apic\apic.hpp" />
     <ClInclude Include="..\platform\pci\pci.hpp" />
     <!-- arch defs -->
@@ -172,6 +176,8 @@
     <ClInclude Include="..\core\trace\exit_trace.hpp" />
     <ClInclude Include="..\core\process\process_track.hpp" />
     <ClInclude Include="..\core\debug\callstack.hpp" />
+    <!-- core: selftest -->
+    <ClInclude Include="..\core\selftest\hw_validate.hpp" />
     <!-- driver -->
     <ClInclude Include="device.hpp" />
     <ClInclude Include="ioctl.hpp" />

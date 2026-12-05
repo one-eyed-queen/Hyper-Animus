@@ -24,6 +24,7 @@
 #include "../core/trace/exit_trace.hpp"
 #include "../core/process/process_track.hpp"
 #include "../core/spoof/timing_jitter.hpp"
+#include "../core/selftest/hw_validate.hpp"
 
 #include <ntstrsafe.h>
 #include <wdmsec.h>
@@ -103,6 +104,23 @@ void Apply_Hw_Bp(Vcpu& rVcpu, u32 u32Slot, u64 u64Addr, u32 u32Cond,
     KeReleaseSpinLock(&rVcpu.oHwBpLock, oOldIrql);
 
     Adjust_Conditioned_Bp_Count(pBackend, bHadCondition, bHasConditionNow);
+}
+
+// Trampoline for animus::selftest::Run_Hardware_Checks - plain function
+// pointer, not a lambda, since hw_validate.hpp stays driver-agnostic.
+void Hw_Report_Cb(void* pCtx, bool bSkipped, bool bOk, const char* pszName) {
+    auto* pOut = static_cast<AnimusSelfTestOut*>(pCtx);
+    if (bSkipped) {
+        ++pOut->u32Skipped;
+        return;
+    }
+    if (bOk) {
+        ++pOut->u32Passed;
+    } else {
+        ++pOut->u32Failed;
+        if (pOut->aFirstFailure[0] == 0)
+            RtlStringCchCopyA(pOut->aFirstFailure, sizeof(pOut->aFirstFailure), pszName);
+    }
 }
 
 // ---- IRP handlers -----------------------------------------------------------
@@ -1284,8 +1302,13 @@ NTSTATUS On_Device_Control(PDEVICE_OBJECT pDevice, PIRP pIrp) {
             oRecord(oShape.Adjust_Tsc(1000) == 1050, "shapeshift.offset");
         }
 
-        ANIMUS_INFO("selftest mask=0x%x passed=%u failed=%u",
-                    u32Mask, pOut->u32Passed, pOut->u32Failed);
+        // Opt-in only - see ANIMUS_SELFTEST_HARDWARE in ioctl.hpp.
+        if ((u32Mask & ANIMUS_SELFTEST_HARDWARE) != 0) {
+            animus::selftest::Run_Hardware_Checks(pOut, &Hw_Report_Cb);
+        }
+
+        ANIMUS_INFO("selftest mask=0x%x passed=%u failed=%u skipped=%u",
+                    u32Mask, pOut->u32Passed, pOut->u32Failed, pOut->u32Skipped);
         ulWritten = sizeof(AnimusSelfTestOut);
         break;
     }

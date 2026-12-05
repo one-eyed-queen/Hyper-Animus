@@ -7,6 +7,7 @@
 #include "../../platform/cpu/control_regs.hpp"
 #include "../../platform/memory/guest_va.hpp"
 #include "../../platform/memory/memory_mapper.hpp"
+#include "../../platform/irql_guard.hpp"
 
 namespace animus::idt {
 
@@ -172,9 +173,17 @@ Status IdtGuard::Configure(const IdtGuardConfig& rCfg,
         return Status::NOT_SUPPORTED;
 
     // Snapshot before touching the previous configuration so a failed
-    // capture leaves the old one intact.
+    // capture leaves the old one intact. Pin the LP doing this SIDT now -
+    // that's the slot this has to land in, not whoever's current later.
     IdtState oSnap = {};
+    u32 u32CaptureLp = 0;
     if (rCfg.bEnabled) {
+        u32CaptureLp = static_cast<u32>(KeGetCurrentProcessorNumberEx(nullptr));
+        if (u32CaptureLp >= LpDirtyFlags::MAX_LPS) {
+            ANIMUS_ERR("idt: LP %u exceeds the %u-LP snapshot array",
+                       u32CaptureLp, LpDirtyFlags::MAX_LPS);
+            return Status::FAILED;
+        }
         const Status eCapture = Capture_Live(oSnap);
         if (eCapture != Status::OK) {
             ANIMUS_WARN("idt: capture failed (base=0x%llx)",
@@ -205,7 +214,8 @@ Status IdtGuard::Configure(const IdtGuardConfig& rCfg,
     KeAcquireSpinLock(&m_oLock, &oldIrql);
     m_oConfig       = rCfg;
     if (rCfg.bEnabled)
-        m_oSnapshot = oSnap;   // disabling keeps the last snapshot for verify
+        // disabling keeps this LP's slot for a later Verify from the same LP.
+        m_aSnapshots[u32CaptureLp] = oSnap;
     m_pBackend      = pBackend;
     m_pHooks        = pHooks;
     m_bHasLidtGate  = bGateNow;
@@ -245,9 +255,9 @@ Status IdtGuard::Configure(const IdtGuardConfig& rCfg,
     if (pBackend && (bGateNow || bProtected))
         pBackend->Request_Immediate_Exit();
 
-    ANIMUS_INFO("idt: guard enabled (base=0x%llx limit=0x%x pages=%u "
+    ANIMUS_INFO("idt: guard enabled (lp=%u base=0x%llx limit=0x%x pages=%u "
                 "repair=%u lidt=%u targetpid=%llu)",
-                static_cast<unsigned long long>(oSnap.u64Base),
+                u32CaptureLp, static_cast<unsigned long long>(oSnap.u64Base),
                 oSnap.u16Limit, rCfg.u32ProtectPages, rCfg.u32Repair,
                 rCfg.u32LidtPolicy,
                 static_cast<unsigned long long>(rCfg.u64TargetPid));
@@ -413,9 +423,15 @@ bool IdtGuard::Take_Flush_Pending() {
 // -----------------------------------------------------------------------
 
 Status IdtGuard::Query(IdtState& rOut) const {
+    RtlZeroMemory(&rOut, sizeof(rOut));
+
+    const u32 u32Lp = static_cast<u32>(KeGetCurrentProcessorNumberEx(nullptr));
+    if (u32Lp >= LpDirtyFlags::MAX_LPS)
+        return Status::FAILED;
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&const_cast<IdtGuard*>(this)->m_oLock, &oldIrql);
-    rOut = m_oSnapshot;
+    rOut = m_aSnapshots[u32Lp];
     KeReleaseSpinLock(&const_cast<IdtGuard*>(this)->m_oLock, oldIrql);
     return rOut.u32Valid ? Status::OK : Status::FAILED;
 }
@@ -423,12 +439,17 @@ Status IdtGuard::Query(IdtState& rOut) const {
 Status IdtGuard::Verify(IdtVerifyResult& rOut, bool bRestore) {
     RtlZeroMemory(&rOut, sizeof(rOut));
 
+    // Snapshot read and the live SIDT below both need the same LP's slot.
+    const u32 u32Lp = static_cast<u32>(KeGetCurrentProcessorNumberEx(nullptr));
+    if (u32Lp >= LpDirtyFlags::MAX_LPS)
+        return Status::FAILED;
+
     // One 4 KiB snapshot copy. The live table is read gate by gate into a
     // 16-byte buffer so this never needs a second full copy on the stack.
     IdtState oSnap = {};
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_oLock, &oldIrql);
-    oSnap = m_oSnapshot;
+    oSnap = m_aSnapshots[u32Lp];
     KeReleaseSpinLock(&m_oLock, oldIrql);
 
     if (!oSnap.u32Valid)
@@ -556,13 +577,30 @@ bool IdtGuard::On_Mtf_Complete(u64 u64IdtBase, u16 u16IdtLimit,
         return false;
     }
 
+    // See platform/irql_guard.hpp. Must check before consuming the pending
+    // flags - skipping here has to leave them armed, not clear them, so a
+    // later completion at a safe IRQL still does the repair/recapture.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("idt: skipping repair/recapture - host IRQL above "
+                   "DISPATCH_LEVEL");
+        return false;
+    }
+
     const LONG lRepair = InterlockedExchange(&m_lRepairPending, 0);
     const LONG lRecapture = InterlockedExchange(&m_lRecapturePending, 0);
     if (lRepair == 0 && lRecapture == 0)
         return false;
 
+    const u32 u32Lp = static_cast<u32>(KeGetCurrentProcessorNumberEx(nullptr));
+    if (u32Lp >= LpDirtyFlags::MAX_LPS) {
+        ANIMUS_ERR("idt: LP %u exceeds the %u-LP snapshot array; dropping "
+                   "pending repair/recapture", u32Lp, LpDirtyFlags::MAX_LPS);
+        return false;
+    }
+
     if (lRepair != 0 && m_oConfig.u32Repair != 0)
-        Repair_Snapshot(u64IdtBase, u16IdtLimit, u64Cr3);
+        Repair_Snapshot(u64IdtBase, u16IdtLimit, u64Cr3, u32Lp);
 
     if (lRecapture != 0) {
         IdtState oNew = {};
@@ -570,7 +608,7 @@ bool IdtGuard::On_Mtf_Complete(u64 u64IdtBase, u16 u16IdtLimit,
             Status::OK) {
             KIRQL oldIrql;
             KeAcquireSpinLock(&m_oLock, &oldIrql);
-            m_oSnapshot = oNew;
+            m_aSnapshots[u32Lp] = oNew;
             const bool bProtect = m_oConfig.u32ProtectPages > 0;
             KeReleaseSpinLock(&m_oLock, oldIrql);
             Increment_U64(m_u64Recaptures);
@@ -587,11 +625,12 @@ bool IdtGuard::On_Mtf_Complete(u64 u64IdtBase, u16 u16IdtLimit,
 }
 
 void IdtGuard::Repair_Snapshot(u64 u64IdtBase, u16 u16IdtLimit,
-                               u64 u64Cr3) {
+                               u64 u64Cr3, u32 u32Lp) {
+    // u32Lp already resolved and bounds-checked by On_Mtf_Complete.
     IdtState oSnap = {};
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_oLock, &oldIrql);
-    oSnap = m_oSnapshot;
+    oSnap = m_aSnapshots[u32Lp];
     KeReleaseSpinLock(&m_oLock, oldIrql);
 
     if (!oSnap.u32Valid)

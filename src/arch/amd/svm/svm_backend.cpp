@@ -688,6 +688,17 @@ public:
         m_oIoDirty.Mark_All_Dirty(smp::Get_Lp_Count());
     }
 
+    // BSOD failsafe, this processor only (see IVirtualization::
+    // Emergency_Devirtualize). Not Disable_On_Cpu: that does a cooperative
+    // Asm_Vmmcall() round-trip and Pool_Alloc/Free, neither safe mid-crash.
+    // AMD has no VMXOFF-equivalent - clearing EFER.SVME is the whole exit.
+    void Emergency_Devirtualize() override {
+        u64 u64Efer = cpu::Read_Msr(x86::IA32_EFER);
+        if (!(u64Efer & EFER_SVME))
+            return;
+        cpu::Write_Msr(x86::IA32_EFER, u64Efer & ~x86::EFER_SVME);
+    }
+
 private:
     // Upserts (adds, or updates in place if the key is already present)
     // one entry in a persistent change table. Caller must hold the

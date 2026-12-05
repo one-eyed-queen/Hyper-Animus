@@ -131,6 +131,13 @@ public:
     // TSC/CR fields are consumed in Setup_Vcpu, so callers must apply this
     // before START (the driver IOCTL enforces that).
     virtual void Apply_Shapeshift_Config(const spoof::ShapeshiftConfig&) {}
+
+    // Best-effort devirtualize of the CURRENT processor, for a bugcheck
+    // callback: no allocation, no KSPIN_LOCK, nothing that can fault or
+    // block. Current LP only - every other LP is already NMI-frozen by
+    // the time any bugcheck callback runs, so there's no safe way to
+    // reach them; never iterate "every VCPU" here.
+    virtual void Emergency_Devirtualize() { }
 };
 
 } // namespace animus

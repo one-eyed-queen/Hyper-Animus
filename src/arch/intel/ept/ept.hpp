@@ -29,6 +29,10 @@ public:
     Paddr  Root_Pointer() const override;
     void   Invalidate() override;
 
+    // EPT's R/W/X bits are independent of each other, so R=0,X=1 is a real,
+    // hardware-enforced execute-only page.
+    bool   Has_Execute_Only() const override { return true; }
+
 private:
     static constexpr u32 MAX_TABLES = 600;
 

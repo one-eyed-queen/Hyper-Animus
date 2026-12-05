@@ -20,16 +20,20 @@
 //                 convention as the rest. page protection is system-wide
 //                 since the IDT is system state.
 //
-// snapshot is per-LP (SIDT reads whichever LP serviced the IOCTL). the page
-// protection is global (one SLAT) so the page stays guarded everywhere, but
-// re-run the configure IOCTL on another LP to grab that LP's IDT. modern
-// Windows has per-CPU IDTs - noting it, not hiding it.
+// snapshot is genuinely per-LP now: m_aSnapshots holds one slot per LP,
+// indexed by KeGetCurrentProcessorNumberEx(nullptr), capped at
+// LpDirtyFlags::MAX_LPS (virtualization.hpp). Configure/Query/Verify/the
+// MTF repair path all read and write the calling LP's own slot - run
+// configure once per LP to populate each one. Page protection stays
+// global (one SLAT) regardless of which LPs have a populated slot.
 //
 // locking: the page handler runs under the hook manager spinlock so it only
 // touches Interlocked counters and never takes our lock. Configure/Verify/
 // On_Mtf_Complete build state outside the lock and publish under it, and
 // none hold it while calling the hook manager (would invert lock order
-// against Handle_Violation).
+// against Handle_Violation). m_oLock guards the whole m_aSnapshots array as
+// one unit. On_Mtf_Complete also checks irql::Safe_To_Lock() first, since
+// it runs on the VM-exit path and can arrive above DISPATCH_LEVEL.
 
 #pragma once
 
@@ -37,6 +41,7 @@
 #include "../../shared/types.hpp"
 #include "../../shared/status.hpp"
 #include "../hook/hook.hpp"
+#include "../backend/virtualization.hpp"  // LpDirtyFlags::MAX_LPS
 
 namespace animus {
 
@@ -128,11 +133,14 @@ public:
     bool Is_Enabled() const { return m_oConfig.bEnabled; }
 
     // Stored snapshot (Query) and a fresh SIDT capture (Capture_Live).
+    // Query returns the calling LP's own slot - call from the same LP
+    // Configure() ran on to see that LP's data.
     Status Query(IdtState& rOut) const;
     Status Capture_Live(IdtState& rOut) const;
 
-    // Compare the live IDT against the snapshot. With bRestore, changed
-    // descriptors are written back when the base and limit still match.
+    // Compare the live IDT against the snapshot, both scoped to the
+    // calling LP's own slot. With bRestore, changed descriptors are
+    // written back when the base and limit still match.
     Status Verify(IdtVerifyResult& rOut, bool bRestore);
 
     // LIDT gate: called from the descriptor-table VM-exit. When the guard is
@@ -149,8 +157,11 @@ public:
     // MTF/#DB completion: restore tampered descriptors / re-snapshot after a
     // trampolined LIDT. u64IdtBase/u16IdtLimit are the guest IDTR values the
     // backend read from the VMCS/VMCB (root-mode SIDT would read the host).
+    // Repair and re-snapshot both operate on the calling LP's own slot.
     // Returns true when this module consumed a pending repair/re-snapshot,
-    // so SVM knows whether the #DB was ours before clearing TF.
+    // so SVM knows whether the #DB was ours before clearing TF. Checks
+    // irql::Safe_To_Lock() first; when unsafe, both pending flags stay
+    // armed for a later completion instead of being dropped.
     bool On_Mtf_Complete(u64 u64IdtBase, u16 u16IdtLimit, u64 u64Cr3);
 
     // A page-permission change from the IOCTL path runs in guest context,
@@ -176,7 +187,11 @@ public:
 
 private:
     IdtGuardConfig m_oConfig = {};
-    IdtState       m_oSnapshot = {};
+    // One slot per LP (see the per-LP comment above). Fixed-size rather
+    // than pool-allocated: g_oIdtGuard is a plain file-scope global with
+    // no Init/Destroy hook to size or free a pool allocation against.
+    // Costs ~1 MiB of .bss at 256 LPs, zero-filled.
+    IdtState       m_aSnapshots[LpDirtyFlags::MAX_LPS] = {};
     KSPIN_LOCK     m_oLock = {};
 
     IVirtualization*    m_pBackend = nullptr;
@@ -208,7 +223,10 @@ private:
     // keep their handler and bookkeeping entries, so callers can refuse a
     // reconfigure instead of reporting a disable that did not happen.
     Status Release_Protection();
-    void   Repair_Snapshot(u64 u64IdtBase, u16 u16IdtLimit, u64 u64Cr3);
+    // u32Lp is the calling LP's index into m_aSnapshots, resolved once by
+    // the caller (On_Mtf_Complete) rather than re-queried here.
+    void   Repair_Snapshot(u64 u64IdtBase, u16 u16IdtLimit, u64 u64Cr3,
+                           u32 u32Lp);
 };
 
 IdtGuard& Idt_Guard();

@@ -24,6 +24,9 @@ public:
     Paddr  Root_Pointer() const override;
     void   Invalidate() override;
 
+    // No independent read bit in this format - see ISlat::Has_Execute_Only.
+    bool   Has_Execute_Only() const override { return false; }
+
 private:
     static constexpr u32 MAX_TABLES = 600;
 

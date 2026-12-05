@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "process_track.hpp"
+#include "../../platform/codex/codex.hpp"
+#include "../../platform/irql_guard.hpp"
 
 namespace animus::process {
 
@@ -74,6 +76,14 @@ void ProcessTrack::Observe_Current(u64 u64CurrentCr3) {
     if (!m_u32UnresolvedCount)
         return;
 
+    // See platform/irql_guard.hpp. Skip this observation; the next CPUID
+    // exit at a safe IRQL resolves it instead.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("process_track: skipping CR3 observation - host IRQL above DISPATCH_LEVEL");
+        return;
+    }
+
     // PsGetCurrentProcessId() returns the PID
     // of the process that OWNS the current thread, not necessarily the
     // process whose address space is active right now - those diverge
@@ -99,6 +109,13 @@ void ProcessTrack::Observe_Current(u64 u64CurrentCr3) {
 }
 
 bool ProcessTrack::Is_Tracked_Pid(u64 u64Pid) const {
+    // See platform/irql_guard.hpp. "Not tracked", same as a genuine miss.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("process_track: skipping Is_Tracked_Pid - host IRQL above DISPATCH_LEVEL");
+        return false;
+    }
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_oLock, &oldIrql);
     bool bFound = false;
@@ -113,6 +130,13 @@ bool ProcessTrack::Is_Tracked_Pid(u64 u64Pid) const {
 }
 
 bool ProcessTrack::Is_Tracked_Cr3(u64 u64Cr3, u64* pOutPid) const {
+    // See platform/irql_guard.hpp. "Not tracked", *pOutPid untouched.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("process_track: skipping Is_Tracked_Cr3 - host IRQL above DISPATCH_LEVEL");
+        return false;
+    }
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_oLock, &oldIrql);
     bool bFound = false;

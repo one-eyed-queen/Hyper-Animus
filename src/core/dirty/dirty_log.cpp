@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "dirty_log.hpp"
 #include "../../platform/memory/pool.hpp"
+#include "../../platform/codex/codex.hpp"
+#include "../../platform/irql_guard.hpp"
 
 namespace animus::dirty {
 
@@ -40,6 +42,14 @@ void DirtyLog::Destroy() {
 }
 
 void DirtyLog::Record(const u64* pGpas, u32 u32Count) {
+    // See platform/irql_guard.hpp. Drop this batch - same "lose records"
+    // outcome as the ring-full branch below.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("dirty_log: skipping record - host IRQL above DISPATCH_LEVEL");
+        return;
+    }
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_oLock, &oldIrql);
 

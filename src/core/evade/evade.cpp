@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "evade.hpp"
 #include "../process/process_track.hpp"
+#include "../../platform/codex/codex.hpp"
+#include "../../platform/irql_guard.hpp"
 
 namespace animus::evade {
 
@@ -75,7 +77,14 @@ bool Evade::Should_Hijack(u64 u64Magic, u64 u64Cr3, u64* pu64Pid) const {
     return true;
 }
 
+// See platform/irql_guard.hpp. Skip = silent, harmless no-op counter bump.
 void Evade::Arm_Counter_Add() {
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("evade: skipping arm-counter update - host IRQL above DISPATCH_LEVEL");
+        return;
+    }
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_oLock, &oldIrql);
     ++m_u64Arms;
@@ -83,6 +92,12 @@ void Evade::Arm_Counter_Add() {
 }
 
 void Evade::Hijack_Counter_Add() {
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("evade: skipping hijack-counter update - host IRQL above DISPATCH_LEVEL");
+        return;
+    }
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_oLock, &oldIrql);
     ++m_u64Hijacks;
@@ -90,6 +105,13 @@ void Evade::Hijack_Counter_Add() {
 }
 
 void Evade::Reject_Counter_Add() {
+    // No call site yet (Record_Reject unused) - guarded for consistency.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("evade: skipping reject-counter update - host IRQL above DISPATCH_LEVEL");
+        return;
+    }
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_oLock, &oldIrql);
     ++m_u64Rejected;

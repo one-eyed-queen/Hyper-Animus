@@ -712,13 +712,19 @@ struct AnimusProcessListOut {
 #define ANIMUS_SELFTEST_DECODER    0x00000001
 #define ANIMUS_SELFTEST_EXPR       0x00000002
 #define ANIMUS_SELFTEST_SHAPESHIFT 0x00000004
+// Real hardware checks (CPU probe, enable/disable cycle, EPT/NPT build,
+// live shadow-hook/hypercall - see core/selftest/hw_validate.*). Has real,
+// brief hardware side effects, so NOT folded into ANIMUS_SELFTEST_ALL.
+#define ANIMUS_SELFTEST_HARDWARE  0x00000008
 #define ANIMUS_SELFTEST_ALL        (ANIMUS_SELFTEST_DECODER | ANIMUS_SELFTEST_EXPR | \
                                     ANIMUS_SELFTEST_SHAPESHIFT)
 #define ANIMUS_SELFTEST_STR     64
 
 // ANIMUS_IOCTL_SELFTEST - run the driver-side checks on this LP and report.
-// u32Mask = 0 runs every test; aFirstFailure carries the first failing
-// check's name (empty when all pass).
+// u32Mask = 0 runs ANIMUS_SELFTEST_ALL (excludes HARDWARE - pass it
+// explicitly); aFirstFailure carries the first failing check's name (empty
+// when all pass). u32Skipped counts precondition-not-met checks - neither
+// pass nor fail, never populate aFirstFailure.
 struct AnimusSelfTestIn {
     u32 u32Mask;
     u32 _pad;
@@ -728,6 +734,9 @@ struct AnimusSelfTestOut {
     u32  u32Passed;
     u32  u32Failed;
     char aFirstFailure[ANIMUS_SELFTEST_STR];
+    // Appended, not inserted - keeps the layout additive for old callers.
+    u32  u32Skipped;
+    u32  _pad;
 };
 
 // ---- Optional exit-trace ring ------------------------------------------------------

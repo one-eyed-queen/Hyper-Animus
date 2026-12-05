@@ -50,6 +50,10 @@ struct HookEntry {
     void*    pHookedVa;         // virtual address of hooked shadow
     bool     bActive;
     bool     bShadowed;         // true = classic EPT hook with shadow pages
+    // true = inverted AMD scheme (no execute-only SLAT). Steady state is
+    // paOriginalPage/RW; an execute fault swaps in paHookedPage/RX for one
+    // single-stepped instruction, then swaps back. See hook.cpp.
+    bool     bAmdNxFallback;
     bool     bNeedsMtf;         // true = waiting for MTF to restore execute-only
     // v8 audit, "failed MTF restoration still leaves a protection hole":
     // set once Handle_Mtf_Restore's SLAT restore fails and this entry's
