@@ -54,6 +54,8 @@ add_executable(AnimusLuaHost
     src/lua/lua_host.hpp
     src/lua/lua_bindings.cpp
     src/lua/lua_bindings.hpp
+    src/lua/lua_event_loop.cpp
+    src/lua/lua_event_loop.hpp
     src/dll/animus_client.cpp
 )
 target_include_directories(AnimusLuaHost PRIVATE deps/luajit/include)

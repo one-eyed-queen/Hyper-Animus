@@ -43,7 +43,11 @@ violations for a policy decision. Targeted W^X not full HVCI.
 - `src/trace/tenet_export.*` - exports the exit-trace ring to CSV and a
   best-effort Tenet-format file (the ring has no per-entry GPRs, so the
   Tenet export is `rip=` lines only).
-- `src/lua/` - a LuaJIT host with four real bindings (`log`, `ping`,
-  `read_memory`, `write_memory`). The full scripting-plugin surface
-  (breakpoint/exit-trace callbacks, an event-loop thread) isn't built -
-  that needs host-side plumbing this is not yet wired to.
+- `src/lua/` - a LuaJIT host with real bindings (`log`, `ping`,
+  `read_memory`, `write_memory`, `read_register`, `set_breakpoint`,
+  `clear_breakpoint`, `on_stop`) and a working event-loop thread
+  (`lua_event_loop.cpp`) that drains `Wait_For_Event` into the
+  registered `on_stop` callback. One callback slot, one script per
+  `AnimusLuaHost.exe` process - not the multi-plugin auto-discovery
+  the roadmap describes, that's TUI (Phase 3) territory. No
+  exit-trace or hook-violation callbacks yet (`on_exit`, `hook_page`).

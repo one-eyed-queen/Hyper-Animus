@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "lua_bindings.hpp"
 #include "../dll/animus_client.hpp"
+#include "../core/debug/ktrap_frame.hpp"
+#include <cstdio>
+#include <cstring>
 
 extern "C" {
 #include <lua.h>
@@ -10,6 +13,39 @@ extern "C" {
 namespace animus::lua {
 
 namespace {
+
+// ref into LUA_REGISTRYINDEX for the animus.on_stop callback, or
+// LUA_NOREF if none registered. One slot, not a per-reason table -
+// AnimusLuaHost runs one script at a time (see lua_main.cpp), so one
+// callback is the actual scope, not an arbitrary-plugin-count registry.
+int g_iOnStopRef = LUA_NOREF;
+
+void Push_Hex_U64(lua_State* pState, u64 u64Value) {
+    char acBuf[2 + 16 + 1];
+    snprintf(acBuf, sizeof(acBuf), "0x%016llx", static_cast<unsigned long long>(u64Value));
+    lua_pushstring(pState, acBuf);
+}
+
+// Same vocabulary as `hwbp set` in animus_cli.cpp's Do_HwBp - duplicated
+// here rather than shared because the CLI's versions are file-local
+// statics, not because the mapping differs.
+u32 Bp_Cond_From_Text(const char* pszText) {
+    if (!strcmp(pszText, "exec"))      return ANIMUS_BP_EXEC;
+    if (!strcmp(pszText, "write"))     return ANIMUS_BP_WRITE;
+    if (!strcmp(pszText, "io"))        return ANIMUS_BP_IO;
+    if (!strcmp(pszText, "read"))      return ANIMUS_BP_RW;
+    if (!strcmp(pszText, "readwrite")) return ANIMUS_BP_RW;
+    if (!strcmp(pszText, "rw"))        return ANIMUS_BP_RW;
+    return 0xFFFFFFFFu;
+}
+
+u32 Bp_Len_From_Text(const char* pszText) {
+    if (!strcmp(pszText, "1")) return ANIMUS_BP_LEN_1;
+    if (!strcmp(pszText, "2")) return ANIMUS_BP_LEN_2;
+    if (!strcmp(pszText, "4")) return ANIMUS_BP_LEN_4;
+    if (!strcmp(pszText, "8")) return ANIMUS_BP_LEN_8;
+    return 0xFFFFFFFFu;
+}
 
 int L_Log(lua_State* pState) {
     const char* pszMsg = luaL_checkstring(pState, 1);
@@ -54,15 +90,120 @@ int L_Write_Memory(lua_State* pState) {
     return 1;
 }
 
+// animus.read_register(vcpu, name) -> hex string, or nil if name is
+// unknown or the IOCTL fails. Returned as a string, not a number -
+// LuaJIT's default number type is a double, which can't hold a full
+// 64-bit address without losing low bits.
+int L_Read_Register(lua_State* pState) {
+    const u32 u32Vcpu = static_cast<u32>(luaL_checkinteger(pState, 1));
+    const char* pszName = luaL_checkstring(pState, 2);
+
+    u8 aBuf[ANIMUS_TRAP_FRAME_SIZE] = {};
+    if (client::Get_Trap_Frame(u32Vcpu, aBuf) != client::Result::OK) {
+        lua_pushnil(pState);
+        return 1;
+    }
+    const auto& f = *reinterpret_cast<const debug::KtrapFrame*>(aBuf);
+
+    u64 u64Value;
+    if      (!strcmp(pszName, "rax")) u64Value = f.Rax;
+    else if (!strcmp(pszName, "rbx")) u64Value = f.Rbx;
+    else if (!strcmp(pszName, "rcx")) u64Value = f.Rcx;
+    else if (!strcmp(pszName, "rdx")) u64Value = f.Rdx;
+    else if (!strcmp(pszName, "rsi")) u64Value = f.Rsi;
+    else if (!strcmp(pszName, "rdi")) u64Value = f.Rdi;
+    else if (!strcmp(pszName, "rbp")) u64Value = f.Rbp;
+    else if (!strcmp(pszName, "rsp")) u64Value = f.Rsp;
+    else if (!strcmp(pszName, "r8"))  u64Value = f.R8;
+    else if (!strcmp(pszName, "r9"))  u64Value = f.R9;
+    else if (!strcmp(pszName, "r10")) u64Value = f.R10;
+    else if (!strcmp(pszName, "r11")) u64Value = f.R11;
+    else if (!strcmp(pszName, "rip")) u64Value = f.Rip;
+    else if (!strcmp(pszName, "eflags")) u64Value = f.EFlags;
+    // r12-r15: not in KTRAP_FRAME - see gdb_dispatch.cpp's Handle_Read_Regs
+    // for the same gap on the GDB side.
+    else {
+        lua_pushnil(pState);
+        return 1;
+    }
+
+    Push_Hex_U64(pState, u64Value);
+    return 1;
+}
+
+// animus.set_breakpoint(slot, vcpu, type, len, addr, [condition]) -> bool
+// type: "exec"|"write"|"io"|"rw"; len (ignored for "exec"): "1"|"2"|"4"|"8".
+int L_Set_Breakpoint(lua_State* pState) {
+    const u32 u32Slot = static_cast<u32>(luaL_checkinteger(pState, 1));
+    const u32 u32Vcpu = static_cast<u32>(luaL_checkinteger(pState, 2));
+    const u32 u32Cond = Bp_Cond_From_Text(luaL_checkstring(pState, 3));
+    const u32 u32Len   = Bp_Len_From_Text(luaL_checkstring(pState, 4));
+    const u64 u64Addr  = static_cast<u64>(luaL_checknumber(pState, 5));
+    const char* pszExpr = lua_gettop(pState) >= 6 ? luaL_checkstring(pState, 6) : nullptr;
+
+    if (u32Cond == 0xFFFFFFFFu || u32Len == 0xFFFFFFFFu) {
+        lua_pushboolean(pState, false);
+        return 1;
+    }
+
+    const bool bOk = client::Set_Hw_Bp(u32Slot, u32Cond, u32Len, u32Vcpu, u64Addr, pszExpr) ==
+        client::Result::OK;
+    lua_pushboolean(pState, bOk);
+    return 1;
+}
+
+int L_Clear_Breakpoint(lua_State* pState) {
+    const u32 u32Slot = static_cast<u32>(luaL_checkinteger(pState, 1));
+    const u32 u32Vcpu = static_cast<u32>(luaL_checkinteger(pState, 2));
+    const bool bOk = client::Clear_Hw_Bp(u32Slot, u32Vcpu) == client::Result::OK;
+    lua_pushboolean(pState, bOk);
+    return 1;
+}
+
+// animus.on_stop(function(reason, rip, cr3) ... end) - registers the
+// callback the event loop (lua_event_loop.cpp) calls on every non-
+// timeout Wait_For_Event. Replaces any previously registered callback;
+// there is one slot, see g_iOnStopRef's comment.
+int L_On_Stop(lua_State* pState) {
+    luaL_checktype(pState, 1, LUA_TFUNCTION);
+    if (g_iOnStopRef != LUA_NOREF)
+        luaL_unref(pState, LUA_REGISTRYINDEX, g_iOnStopRef);
+    g_iOnStopRef = luaL_ref(pState, LUA_REGISTRYINDEX);
+    return 0;
+}
+
 } // namespace
+
+// Called only from the event-loop thread, and only after LuaHost's
+// initial Run_File has returned on the main thread - see lua_main.cpp's
+// comment on why that ordering makes this the sole thread touching
+// pState from this point on.
+void Invoke_On_Stop(lua_State* pState, u32 u32Reason, u64 u64Rip, u64 u64Cr3) {
+    if (g_iOnStopRef == LUA_NOREF) return;
+
+    lua_rawgeti(pState, LUA_REGISTRYINDEX, g_iOnStopRef);
+    lua_pushinteger(pState, static_cast<lua_Integer>(u32Reason));
+    Push_Hex_U64(pState, u64Rip);
+    Push_Hex_U64(pState, u64Cr3);
+    if (lua_pcall(pState, 3, 0, 0) != 0) {
+        printf("[lua] on_stop callback error: %s\n", lua_tostring(pState, -1));
+        lua_pop(pState, 1);
+    }
+}
+
+bool Has_On_Stop_Callback() { return g_iOnStopRef != LUA_NOREF; }
 
 void Register_Bindings(lua_State* pState) {
     lua_newtable(pState);
 
-    lua_pushcfunction(pState, L_Log);          lua_setfield(pState, -2, "log");
-    lua_pushcfunction(pState, L_Ping);         lua_setfield(pState, -2, "ping");
-    lua_pushcfunction(pState, L_Read_Memory);  lua_setfield(pState, -2, "read_memory");
-    lua_pushcfunction(pState, L_Write_Memory); lua_setfield(pState, -2, "write_memory");
+    lua_pushcfunction(pState, L_Log);             lua_setfield(pState, -2, "log");
+    lua_pushcfunction(pState, L_Ping);            lua_setfield(pState, -2, "ping");
+    lua_pushcfunction(pState, L_Read_Memory);     lua_setfield(pState, -2, "read_memory");
+    lua_pushcfunction(pState, L_Write_Memory);    lua_setfield(pState, -2, "write_memory");
+    lua_pushcfunction(pState, L_Read_Register);   lua_setfield(pState, -2, "read_register");
+    lua_pushcfunction(pState, L_Set_Breakpoint);  lua_setfield(pState, -2, "set_breakpoint");
+    lua_pushcfunction(pState, L_Clear_Breakpoint);lua_setfield(pState, -2, "clear_breakpoint");
+    lua_pushcfunction(pState, L_On_Stop);         lua_setfield(pState, -2, "on_stop");
 
     lua_setglobal(pState, "animus");
 }

@@ -81,6 +81,7 @@ project "AnimusLuaHost"
         "src/lua/lua_main.cpp",
         "src/lua/lua_host.cpp", "src/lua/lua_host.hpp",
         "src/lua/lua_bindings.cpp", "src/lua/lua_bindings.hpp",
+        "src/lua/lua_event_loop.cpp", "src/lua/lua_event_loop.hpp",
         "src/dll/animus_client.cpp",
     }
     includedirs { "deps/luajit/include" }
