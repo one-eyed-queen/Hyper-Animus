@@ -40,7 +40,7 @@ bool Hex_Decode(const std::string& rHex, std::vector<u8>& rOut) {
 }
 
 template <typename T>
-void Push_LE(std::string& rOut, T oValue) {
+void Push_Le(std::string& rOut, T oValue) {
     rOut += Hex_Encode(reinterpret_cast<const u8*>(&oValue), sizeof(T));
 }
 
@@ -98,21 +98,21 @@ std::string GdbDispatch::Handle_Read_Regs() {
 
     // Order must match gdb_target_xml.hpp exactly.
     std::string oOut;
-    Push_LE(oOut, f.Rax); Push_LE(oOut, f.Rbx); Push_LE(oOut, f.Rcx); Push_LE(oOut, f.Rdx);
-    Push_LE(oOut, f.Rsi); Push_LE(oOut, f.Rdi); Push_LE(oOut, f.Rbp); Push_LE(oOut, f.Rsp);
-    Push_LE(oOut, f.R8);  Push_LE(oOut, f.R9);  Push_LE(oOut, f.R10); Push_LE(oOut, f.R11);
+    Push_Le(oOut, f.Rax); Push_Le(oOut, f.Rbx); Push_Le(oOut, f.Rcx); Push_Le(oOut, f.Rdx);
+    Push_Le(oOut, f.Rsi); Push_Le(oOut, f.Rdi); Push_Le(oOut, f.Rbp); Push_Le(oOut, f.Rsp);
+    Push_Le(oOut, f.R8);  Push_Le(oOut, f.R9);  Push_Le(oOut, f.R10); Push_Le(oOut, f.R11);
     // KTRAP_FRAME has no r12-r15 slots (matches real Windows KTRAP_FRAME -
     // those are callee-saved and not part of a plain trap frame), even
     // though the VM-exit's GuestRegs captured them. Report unavailable
     // rather than guessing.
     Push_Unavailable(oOut, 8); Push_Unavailable(oOut, 8);
     Push_Unavailable(oOut, 8); Push_Unavailable(oOut, 8);
-    Push_LE(oOut, f.Rip);
-    Push_LE(oOut, f.EFlags);
+    Push_Le(oOut, f.Rip);
+    Push_Le(oOut, f.EFlags);
     const u32 u32Cs = f.SegCs, u32Ss = f.SegSs, u32Ds = f.SegDs;
     const u32 u32Es = f.SegEs, u32Fs = f.SegFs, u32Gs = f.SegGs;
-    Push_LE(oOut, u32Cs); Push_LE(oOut, u32Ss); Push_LE(oOut, u32Ds);
-    Push_LE(oOut, u32Es); Push_LE(oOut, u32Fs); Push_LE(oOut, u32Gs);
+    Push_Le(oOut, u32Cs); Push_Le(oOut, u32Ss); Push_Le(oOut, u32Ds);
+    Push_Le(oOut, u32Es); Push_Le(oOut, u32Fs); Push_Le(oOut, u32Gs);
     return oOut;
 }
 

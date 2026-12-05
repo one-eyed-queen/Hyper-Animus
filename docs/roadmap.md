@@ -34,3 +34,16 @@ violations for a policy decision. Targeted W^X not full HVCI.
 - LBR (Last Branch Record) capture next to the exit trace.
 - Intel Processor Trace integration (big, hardware-gated).
 - Per-VCPU EPT views for hooks, which would close the shared-window race.
+
+## Started - ecosystem hooks
+
+- `src/gdb/` - a GDB remote serial protocol stub (TCP + packet framing,
+  command dispatch) so IDA/Ghidra/r2 can attach. Single VCPU only so
+  far; no register-write IOCTL exists yet so `G` is unimplemented.
+- `src/trace/tenet_export.*` - exports the exit-trace ring to CSV and a
+  best-effort Tenet-format file (the ring has no per-entry GPRs, so the
+  Tenet export is `rip=` lines only).
+- `src/lua/` - a LuaJIT host with four real bindings (`log`, `ping`,
+  `read_memory`, `write_memory`). The full scripting-plugin surface
+  (breakpoint/exit-trace callbacks, an event-loop thread) isn't built -
+  that needs host-side plumbing this is not yet wired to.
