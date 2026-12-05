@@ -1214,46 +1214,76 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
 
     // Debugger halt-check: if Break_All() was issued, spin here until
     // Continue_All() releases us. While spinning, execute any dispatched
-    // tasks (MSR bitmap changes, exception bitmap updates, etc.).
-    if (pState->pVcpu) {
-        auto* pDbg = debug::Debug_Ctrl().Get_State(pState->pVcpu->u32Index);
-        if (pDbg && pDbg->u32Halted) {
-            while (pDbg->u32Halted) {
-                auto* pTask = debug::Debug_Ctrl().Check_Task(pState->pVcpu->u32Index);
-                if (pTask) {
-                    switch (pTask->eTask) {
-                    case debug::HaltedTask::SET_EXCEPTION_BITMAP:
-                        pState->pBackend->Set_Exception_Bitmap(static_cast<u32>(pTask->u64Param));
-                        break;
-                    case debug::HaltedTask::INVALIDATE_EPT:
-                        // this previously called INVVPID,
-                        // which invalidates VPID-tagged linear/combined
-                        // mappings and does nothing to EPT-derived GPA->HPA
-                        // translations. INVEPT is the correct instruction;
-                        // ISlat::Invalidate() issues it via Asm_Invept.
-                        if (pState->pVcpu->pSlat)
-                            pState->pVcpu->pSlat->Invalidate();
-                        break;
-                    default:
-                        break;
-                    }
-                    debug::Debug_Ctrl().Complete_Task(pState->pVcpu->u32Index);
-                }
-                // if the control processor never
-                // calls IOCTL_DEBUG_CONTINUE (crashed, forgot, or itself
-                // got stuck), this LP self-resumes after HALT_TIMEOUT_100NS
-                // instead of spinning forever. Does not touch m_u32Broken -
-                // other LPs and the "is broken" status are unaffected.
-                if (KeQueryInterruptTime() - pDbg->u64HaltStartTick > debug::HALT_TIMEOUT_100NS) {
-                    ANIMUS_WARN("[LP %u] debugger halt timed out; self-resuming",
-                                pState->pVcpu->u32Index);
+    // tasks (MSR bitmap changes, exception bitmap updates, single-step
+    // arming).
+    //
+    // Pulled into a lambda so the #DB single-step completion handler
+    // further down (inside the per-reason switch) can re-enter the same
+    // spin after re-arming u32Halted, instead of returning through
+    // Handle_Vmx_Exit and letting the guest run past the stepped
+    // instruction before the next natural VM-exit notices the flag.
+    debug::LpDebugState* pDbg = pState->pVcpu
+        ? debug::Debug_Ctrl().Get_State(pState->pVcpu->u32Index)
+        : nullptr;
+
+    auto Spin_While_Halted = [&]() {
+        while (pDbg->u32Halted) {
+            auto* pTask = debug::Debug_Ctrl().Check_Task(pState->pVcpu->u32Index);
+            if (pTask) {
+                switch (pTask->eTask) {
+                case debug::HaltedTask::SET_EXCEPTION_BITMAP:
+                    pState->pBackend->Set_Exception_Bitmap(static_cast<u32>(pTask->u64Param));
+                    break;
+                case debug::HaltedTask::INVALIDATE_EPT:
+                    // this previously called INVVPID,
+                    // which invalidates VPID-tagged linear/combined
+                    // mappings and does nothing to EPT-derived GPA->HPA
+                    // translations. INVEPT is the correct instruction;
+                    // ISlat::Invalidate() issues it via Asm_Invept.
+                    if (pState->pVcpu->pSlat)
+                        pState->pVcpu->pSlat->Invalidate();
+                    break;
+                case debug::HaltedTask::SINGLE_STEP: {
+                    // Arm RFLAGS.TF and release this LP for exactly one
+                    // guest instruction; the #DB handler below catches
+                    // the resulting trap and re-halts. Force VECTOR_DB
+                    // into the exception bitmap for the duration if it
+                    // wasn't already there - without it the TF trap
+                    // never reaches us as a VM-exit at all.
+                    u64 u64Rflags = 0;
+                    __vmx_vmread(VMCS_GUEST_RFLAGS, &u64Rflags);
+                    __vmx_vmwrite(VMCS_GUEST_RFLAGS, u64Rflags | (1ull << 8));
+                    const u32 u32Bitmap = pState->pBackend->Get_Exception_Bitmap();
+                    pState->pVcpu->bSingleStepDbWasEnabled =
+                        (u32Bitmap & (1u << event::VECTOR_DB)) != 0;
+                    if (!pState->pVcpu->bSingleStepDbWasEnabled)
+                        pState->pBackend->Set_Exception_Bitmap(u32Bitmap | (1u << event::VECTOR_DB));
+                    pState->pVcpu->bSingleStepPending = true;
                     debug::Debug_Ctrl().Continue_One(pState->pVcpu->u32Index);
                     break;
                 }
-                _mm_pause();
+                default:
+                    break;
+                }
+                debug::Debug_Ctrl().Complete_Task(pState->pVcpu->u32Index);
             }
+            // if the control processor never
+            // calls IOCTL_DEBUG_CONTINUE (crashed, forgot, or itself
+            // got stuck), this LP self-resumes after HALT_TIMEOUT_100NS
+            // instead of spinning forever. Does not touch m_u32Broken -
+            // other LPs and the "is broken" status are unaffected.
+            if (KeQueryInterruptTime() - pDbg->u64HaltStartTick > debug::HALT_TIMEOUT_100NS) {
+                ANIMUS_WARN("[LP %u] debugger halt timed out; self-resuming",
+                            pState->pVcpu->u32Index);
+                debug::Debug_Ctrl().Continue_One(pState->pVcpu->u32Index);
+                break;
+            }
+            _mm_pause();
         }
-    }
+    };
+
+    if (pDbg && pDbg->u32Halted)
+        Spin_While_Halted();
 
     const bool bResume = [&]() -> bool {
     switch (u32Reason) {
@@ -1706,6 +1736,37 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
             }
 
             if (u32Vector == event::VECTOR_DB && pState->pVcpu) {
+                // IOCTL_SINGLE_STEP / GDB 's': this is our own TF trap, not
+                // the guest's. Clear TF, restore the exception bitmap if we
+                // forced VECTOR_DB on for the step, re-halt immediately (via
+                // Spin_While_Halted, not just setting u32Halted - the flag
+                // alone wouldn't take effect until the next unrelated
+                // VM-exit, letting the guest run past the stepped
+                // instruction), and report the stop before resuming.
+                if (pState->pVcpu->bSingleStepPending) {
+                    pState->pVcpu->bSingleStepPending = false;
+                    u64 u64Rflags = 0;
+                    __vmx_vmread(VMCS_GUEST_RFLAGS, &u64Rflags);
+                    __vmx_vmwrite(VMCS_GUEST_RFLAGS, u64Rflags & ~(1ull << 8));
+                    if (!pState->pVcpu->bSingleStepDbWasEnabled) {
+                        const u32 u32Bitmap = pState->pBackend->Get_Exception_Bitmap();
+                        pState->pBackend->Set_Exception_Bitmap(u32Bitmap & ~(1u << event::VECTOR_DB));
+                    }
+                    u64 u64RipNow = 0, u64Cr3Now = 0;
+                    __vmx_vmread(VMCS_GUEST_RIP, &u64RipNow);
+                    __vmx_vmread(VMCS_GUEST_CR3, &u64Cr3Now);
+                    if (pDbg) {
+                        pDbg->u64HaltStartTick = KeQueryInterruptTime();
+                        InterlockedExchange(reinterpret_cast<volatile long*>(
+                            const_cast<volatile u32*>(&pDbg->u32Halted)), 1);
+                        debug::Debug_Ctrl().Report_Stop(pState->pVcpu->u32Index,
+                                                         debug::StopReason::SINGLE_STEP,
+                                                         u64RipNow, u64Cr3Now);
+                        Spin_While_Halted();
+                    }
+                    return true;
+                }
+
                 // Debuggee transparency: the EFER.SCE hook emulated the SYSCALL
                 // and forced RFLAGS.TF on the emulated SYSRET, so a #DB here is the
                 // first-user-instruction single step of the after-scrub return

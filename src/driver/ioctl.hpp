@@ -822,3 +822,38 @@ struct AnimusShapeshiftSetIn {
     u64 au64Cr[4];
     u64 au64Dr[6];
 };
+
+// ---- Single-step / GDB stub stop-event wait ------------------------------------
+// Single-step only runs a halted LP - IOCTL_DEBUG_BREAK (or a prior step/stop)
+// must have put it there first.
+#define ANIMUS_IOCTL_SINGLE_STEP ANIMUS_IOCTL(0x8ED)
+
+struct AnimusSingleStepIn {
+    u32 u32VcpuIndex;
+    u32 _pad;
+};
+
+// ANIMUS_IOCTL_WAIT_EVENT blocks the calling thread (PASSIVE_LEVEL, the IOCTL
+// dispatch thread itself) until Break_All() or a single-step's #DB reports a
+// stop, or u32TimeoutMs elapses (0 = wait forever). u64Rip/u64Cr3 are only
+// meaningful for STOP_REASON_SINGLE_STEP - a manual break doesn't know which
+// LP will actually land where; follow up with GET_TRAP_FRAME.
+#define ANIMUS_IOCTL_WAIT_EVENT ANIMUS_IOCTL(0x8EE)
+
+#define ANIMUS_STOP_REASON_NONE        0
+#define ANIMUS_STOP_REASON_MANUAL      1
+#define ANIMUS_STOP_REASON_SINGLE_STEP 2
+
+struct AnimusWaitEventIn {
+    u32 u32TimeoutMs;
+    u32 _pad;
+};
+
+struct AnimusWaitEventOut {
+    u32 u32TimedOut;
+    u32 u32CoreId;
+    u32 u32Reason;      // ANIMUS_STOP_REASON_*
+    u32 _pad;
+    u64 u64Rip;
+    u64 u64Cr3;
+};

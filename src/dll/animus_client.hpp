@@ -85,6 +85,8 @@ Result List_Hw_Bp(u32 u32VcpuIndex, AnimusListHwBpOut& rOut, HANDLE hDevice = IN
 Result Debug_Break(HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Debug_Continue(HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Debug_Status(AnimusDebugStatusOut& rOut, HANDLE hDevice = INVALID_HANDLE_VALUE);
+Result Single_Step(u32 u32VcpuIndex, HANDLE hDevice = INVALID_HANDLE_VALUE);
+Result Wait_For_Event(u32 u32TimeoutMs, AnimusWaitEventOut& rOut, HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Io_Port_Intercept(u16 u16Port, bool bEnable, HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Desc_Table_Intercept(u32 u32Register, bool bEnable, HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Cr_Write_Intercept(u32 u32CrNum, bool bEnable, HANDLE hDevice = INVALID_HANDLE_VALUE);
@@ -144,6 +146,8 @@ ANIMUS_API int  Animus_List_Hw_Bp(u32 u32VcpuIndex, AnimusListHwBpOut* pOut);
 ANIMUS_API int  Animus_Debug_Break();
 ANIMUS_API int  Animus_Debug_Continue();
 ANIMUS_API int  Animus_Debug_Status(AnimusDebugStatusOut* pOut);
+ANIMUS_API int  Animus_Single_Step(u32 u32VcpuIndex);
+ANIMUS_API int  Animus_Wait_For_Event(u32 u32TimeoutMs, AnimusWaitEventOut* pOut);
 ANIMUS_API int  Animus_Io_Port_Intercept(u16 u16Port, int bEnable);
 ANIMUS_API int  Animus_Desc_Table_Intercept(u32 u32Register, int bEnable);
 ANIMUS_API int  Animus_Cr_Write_Intercept(u32 u32CrNum, int bEnable);

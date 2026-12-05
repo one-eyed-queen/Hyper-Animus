@@ -805,43 +805,73 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
 
     // Debugger halt-check: spin while Break_All() is active, executing
     // dispatched tasks. Mirror of the VMX halt-check pattern.
-    if (pState->pVcpu) {
-        auto* pDbg = debug::Debug_Ctrl().Get_State(pState->pVcpu->u32Index);
-        if (pDbg && pDbg->u32Halted) {
-            while (pDbg->u32Halted) {
-                auto* pTask = debug::Debug_Ctrl().Check_Task(pState->pVcpu->u32Index);
-                if (pTask) {
-                    switch (pTask->eTask) {
-                    case debug::HaltedTask::SET_EXCEPTION_BITMAP:
-                        pState->pBackend->Set_Exception_Bitmap(static_cast<u32>(pTask->u64Param));
-                        break;
-                    case debug::HaltedTask::INVALIDATE_EPT:
-                        // clearing the NP clean bit alone
-                        // does not flush cached NPT translations - it only
-                        // tells the CPU the control area changed. The actual
-                        // AMD mechanism is TLB_CONTROL: 1 = flush this ASID's
-                        // TLB (including NPT-walk caches) on the next VMRUN.
-                        rVmcb.oControl.u32TlbControl = 1;
-                        rVmcb.oControl.u64VmcbCleanBits &= ~(1ull << 4);
-                        break;
-                    default:
-                        break;
-                    }
-                    debug::Debug_Ctrl().Complete_Task(pState->pVcpu->u32Index);
-                }
-                // see VMX's equivalent block for
-                // the full explanation: self-resume if the control
-                // processor never calls IOCTL_DEBUG_CONTINUE.
-                if (KeQueryInterruptTime() - pDbg->u64HaltStartTick > debug::HALT_TIMEOUT_100NS) {
-                    ANIMUS_WARN("[LP %u] debugger halt timed out; self-resuming",
-                                pState->pVcpu->u32Index);
+    //
+    // Pulled into a lambda (see VMX's equivalent block for the full
+    // explanation) so the single-step completion handler below can
+    // re-enter the same spin after re-arming u32Halted, instead of
+    // returning through Handle_Svm_Exit and letting the guest run past
+    // the stepped instruction before the next natural VM-exit notices
+    // the flag.
+    debug::LpDebugState* pDbg = pState->pVcpu
+        ? debug::Debug_Ctrl().Get_State(pState->pVcpu->u32Index)
+        : nullptr;
+
+    auto Spin_While_Halted = [&]() {
+        while (pDbg->u32Halted) {
+            auto* pTask = debug::Debug_Ctrl().Check_Task(pState->pVcpu->u32Index);
+            if (pTask) {
+                switch (pTask->eTask) {
+                case debug::HaltedTask::SET_EXCEPTION_BITMAP:
+                    pState->pBackend->Set_Exception_Bitmap(static_cast<u32>(pTask->u64Param));
+                    break;
+                case debug::HaltedTask::INVALIDATE_EPT:
+                    // clearing the NP clean bit alone
+                    // does not flush cached NPT translations - it only
+                    // tells the CPU the control area changed. The actual
+                    // AMD mechanism is TLB_CONTROL: 1 = flush this ASID's
+                    // TLB (including NPT-walk caches) on the next VMRUN.
+                    rVmcb.oControl.u32TlbControl = 1;
+                    rVmcb.oControl.u64VmcbCleanBits &= ~(1ull << 4);
+                    break;
+                case debug::HaltedTask::SINGLE_STEP: {
+                    // Arm TF and release this LP for exactly one guest
+                    // instruction; the #DB case above catches the trap and
+                    // re-halts. Force the DB intercept on for the duration
+                    // if it wasn't already there - through Set_Exception_
+                    // Bitmap, not a direct VMCB poke, so the dirty-flag
+                    // commit further down this function (gated on
+                    // m_oExBmpDirty) applies it before VMRUN instead of a
+                    // stale m_u32ExceptionBitmap overwriting it.
+                    rVmcb.oSave.u64Rflags |= (1ull << 8);
+                    const u32 u32Bitmap = pState->pBackend->Get_Exception_Bitmap();
+                    pState->pVcpu->bSingleStepDbWasEnabled =
+                        (u32Bitmap & (1u << 1)) != 0;
+                    if (!pState->pVcpu->bSingleStepDbWasEnabled)
+                        pState->pBackend->Set_Exception_Bitmap(u32Bitmap | (1u << 1));
+                    pState->pVcpu->bSingleStepPending = true;
                     debug::Debug_Ctrl().Continue_One(pState->pVcpu->u32Index);
                     break;
                 }
-                _mm_pause();
+                default:
+                    break;
+                }
+                debug::Debug_Ctrl().Complete_Task(pState->pVcpu->u32Index);
             }
+            // see VMX's equivalent block for
+            // the full explanation: self-resume if the control
+            // processor never calls IOCTL_DEBUG_CONTINUE.
+            if (KeQueryInterruptTime() - pDbg->u64HaltStartTick > debug::HALT_TIMEOUT_100NS) {
+                ANIMUS_WARN("[LP %u] debugger halt timed out; self-resuming",
+                            pState->pVcpu->u32Index);
+                debug::Debug_Ctrl().Continue_One(pState->pVcpu->u32Index);
+                break;
+            }
+            _mm_pause();
         }
-    }
+    };
+
+    if (pDbg && pDbg->u32Halted)
+        Spin_While_Halted();
 
     const bool bResume = [&]() -> bool {
     switch (u64Code) {
@@ -1117,6 +1147,30 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
     }
 
     case (VMEXIT_EXCP_BASE + 1): {
+        // IOCTL_SINGLE_STEP / GDB 's': this is our own TF trap, not the
+        // guest's - checked first and returned early, same as VMX's
+        // equivalent block, rather than folded into bOurs below (that path
+        // unconditionally clears the DB intercept, which would be wrong
+        // here if a hw breakpoint also needs it kept armed).
+        if (pState->pVcpu && pState->pVcpu->bSingleStepPending) {
+            pState->pVcpu->bSingleStepPending = false;
+            rVmcb.oSave.u64Rflags &= ~(1ull << 8);
+            if (!pState->pVcpu->bSingleStepDbWasEnabled) {
+                const u32 u32Bitmap = pState->pBackend->Get_Exception_Bitmap();
+                pState->pBackend->Set_Exception_Bitmap(u32Bitmap & ~(1u << 1));
+            }
+            if (pDbg) {
+                pDbg->u64HaltStartTick = KeQueryInterruptTime();
+                InterlockedExchange(reinterpret_cast<volatile long*>(
+                    const_cast<volatile u32*>(&pDbg->u32Halted)), 1);
+                debug::Debug_Ctrl().Report_Stop(pState->pVcpu->u32Index,
+                                                 debug::StopReason::SINGLE_STEP,
+                                                 rVmcb.oSave.u64Rip, rVmcb.oSave.u64Cr3);
+                Spin_While_Halted();
+            }
+            return true;
+        }
+
         bool bOurs = false;
 
         // IDT guard: a write to a protected IDT page granted RWX and forced

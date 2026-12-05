@@ -2,6 +2,8 @@
 #include "debug_state.hpp"
 #include "../../platform/memory/pool.hpp"
 #include "../../platform/apic/apic.hpp"
+#include "../../platform/irql_guard.hpp"
+#include "../../platform/codex/codex.hpp"
 
 namespace animus::debug {
 
@@ -24,6 +26,8 @@ Status DebugController::Init(u32 u32LpCount) {
 
     m_u32LpCount = u32LpCount;
     m_u32Broken  = 0;
+    KeInitializeEvent(&m_oStopEvent, SynchronizationEvent, FALSE);
+    KeInitializeSpinLock(&m_oStopLock);
     return Status::OK;
 }
 
@@ -59,6 +63,11 @@ Status DebugController::Break_All() {
     }
 
     apic::Send_Nmi_All_Ex_Self();
+
+    // u64Rip/u64Cr3 unknown here - Break_All() runs on whatever LP issued
+    // the IOCTL, not the one that actually stops. The caller follows up
+    // with GET_TRAP_FRAME once Wait_For_Stop returns.
+    Report_Stop(u32SelfCore, StopReason::MANUAL, 0, 0);
     return Status::OK;
 }
 
@@ -126,6 +135,42 @@ void DebugController::Complete_Task(u32 u32CoreId) {
 LpDebugState* DebugController::Get_State(u32 u32CoreId) {
     if (u32CoreId >= m_u32LpCount) return nullptr;
     return &m_aStates[u32CoreId];
+}
+
+void DebugController::Report_Stop(u32 u32CoreId, StopReason eReason,
+                                   u64 u64Rip, u64 u64Cr3) {
+    // See platform/irql_guard.hpp. Called from the #DB single-step path,
+    // which can arrive above DISPATCH_LEVEL like any other exit-path code.
+    if (!irql::Safe_To_Lock()) {
+        irql::Note_Unsafe_Irql_Skip();
+        ANIMUS_ERR("debug: skipping stop report - host IRQL above DISPATCH_LEVEL");
+        return;
+    }
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_oStopLock, &oldIrql);
+    m_oLastStop = StopInfo{ u32CoreId, eReason, u64Rip, u64Cr3 };
+    KeReleaseSpinLock(&m_oStopLock, oldIrql);
+    KeSetEvent(&m_oStopEvent, IO_NO_INCREMENT, FALSE);
+}
+
+Status DebugController::Wait_For_Stop(StopInfo& rOut, u32 u32TimeoutMs) {
+    LARGE_INTEGER liTimeout;
+    PLARGE_INTEGER pTimeout = nullptr;
+    if (u32TimeoutMs != 0) {
+        liTimeout.QuadPart = -static_cast<i64>(u32TimeoutMs) * 10'000ll;
+        pTimeout = &liTimeout;
+    }
+    const NTSTATUS eWait = KeWaitForSingleObject(&m_oStopEvent, Executive,
+                                                  KernelMode, FALSE, pTimeout);
+    if (eWait == STATUS_TIMEOUT)
+        return Status::TIMEOUT;
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_oStopLock, &oldIrql);
+    rOut = m_oLastStop;
+    KeReleaseSpinLock(&m_oStopLock, oldIrql);
+    return Status::OK;
 }
 
 } // namespace animus::debug

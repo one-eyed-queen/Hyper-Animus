@@ -13,6 +13,7 @@ enum class Status {
     OWNED_BY_OTHER_HV,    // Hyper-V / VBS already present
     OUT_OF_MEMORY,
     FAILED,
+    TIMEOUT,
 };
 
 const char* Status_Name(Status eStatus);

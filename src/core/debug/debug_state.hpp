@@ -27,10 +27,34 @@ namespace animus::debug {
 // to exactly the tasks that are implemented; extend both together
 // (enum value + switch case in vmx_backend.cpp/svm_backend.cpp + the
 // IOCTL that calls Dispatch_Task) when a real caller needs more.
+//
+// SINGLE_STEP is shaped differently from the other two: it doesn't
+// Complete_Task while still halted, it arms RFLAGS.TF and releases the
+// LP for exactly one guest instruction. See Report_Stop/Wait_For_Stop
+// below for how the caller learns the step actually landed.
 enum class HaltedTask : u32 {
     NONE                  = 0,
     SET_EXCEPTION_BITMAP  = 1,
     INVALIDATE_EPT        = 2,
+    SINGLE_STEP           = 3,
+};
+
+// What woke Wait_For_Stop.
+enum class StopReason : u32 {
+    NONE        = 0,
+    MANUAL      = 1,   // Break_All() - a GDB Ctrl-C or plain IOCTL_DEBUG_BREAK
+    SINGLE_STEP = 2,
+};
+
+// u64Rip/u64Cr3 are only meaningful for SINGLE_STEP - captured straight
+// from the VMCS/VMCB at the #DB that ended the step. MANUAL doesn't know
+// them (Break_All() runs on whatever LP issued the IOCTL, not the one
+// that stopped); the caller follows up with GET_TRAP_FRAME.
+struct StopInfo {
+    u32        u32CoreId;
+    StopReason eReason;
+    u64        u64Rip;
+    u64        u64Cr3;
 };
 
 struct HaltedTaskSlot {
@@ -100,10 +124,24 @@ public:
     // Per-LP state accessor for the exit handler's halt check.
     LpDebugState* Get_State(u32 u32CoreId);
 
+    // Record the most recent stop and wake whoever's in Wait_For_Stop.
+    // Callable up to DISPATCH_LEVEL - the #DB single-step handler calls
+    // this from the exit path, same IRQL ceiling as everything else there.
+    void Report_Stop(u32 u32CoreId, StopReason eReason, u64 u64Rip, u64 u64Cr3);
+
+    // Blocks for the next Report_Stop. u32TimeoutMs == 0 waits forever.
+    // PASSIVE_LEVEL only - this is the WAIT_EVENT IOCTL thread blocking,
+    // not exit-path code.
+    Status Wait_For_Stop(StopInfo& rOut, u32 u32TimeoutMs);
+
 private:
     LpDebugState* m_aStates    = nullptr;
     u32           m_u32LpCount = 0;
     volatile u32  m_u32Broken  = 0;
+
+    KEVENT        m_oStopEvent = {};
+    StopInfo      m_oLastStop  = {};
+    KSPIN_LOCK    m_oStopLock  = {};
 };
 
 // Singleton - initialized alongside Yggdrasil.

@@ -159,6 +159,16 @@ struct Vcpu {
     HwBreakpoint aHwBp[4]   = {};   // guarded by oHwBpLock
     u32          u32DrDirty = 0;    // guarded by oHwBpLock
     KSPIN_LOCK   oHwBpLock  = {};
+
+    // IOCTL_SINGLE_STEP / GDB 's': armed by the halt-spin loop when it
+    // sees HaltedTask::SINGLE_STEP (sets RFLAGS.TF, releases this LP for
+    // one instruction), consumed by the #DB handler once the TF trap
+    // lands. bSingleStepDbWasEnabled records whether VECTOR_DB was
+    // already in the exception bitmap before stepping forced it on, so
+    // completion can restore rather than always clear it. Per-VCPU,
+    // lock-free, owner LP only - same shape as u32MtfPending.
+    bool bSingleStepPending      = false;
+    bool bSingleStepDbWasEnabled = false;
 };
 
 } // namespace animus

@@ -687,6 +687,36 @@ Result Debug_Status(AnimusDebugStatusOut& rOut, HANDLE hDevice) {
     return Result::OK;
 }
 
+Result Single_Step(u32 u32VcpuIndex, HANDLE hDevice) {
+    bool bOwned = false;
+    HANDLE h = Resolve_Handle(hDevice, bOwned);
+    if (h == INVALID_HANDLE_VALUE)
+        return Result::WIN32_ERROR;
+    const AnimusSingleStepIn oIn = { u32VcpuIndex, 0 };
+    DWORD dwRet = 0;
+    const bool bOk = Send_Ioctl(h, ANIMUS_IOCTL_SINGLE_STEP,
+                                &oIn, sizeof(oIn), nullptr, 0, dwRet);
+    if (bOwned) CloseHandle(h);
+    return bOk ? Result::OK : Result::WIN32_ERROR;
+}
+
+// Blocks for as long as u32TimeoutMs says (0 = forever) - DeviceIoControl
+// itself just waits for the IRP, which is however long Wait_For_Stop takes.
+Result Wait_For_Event(u32 u32TimeoutMs, AnimusWaitEventOut& rOut, HANDLE hDevice) {
+    bool bOwned = false;
+    HANDLE h = Resolve_Handle(hDevice, bOwned);
+    if (h == INVALID_HANDLE_VALUE)
+        return Result::WIN32_ERROR;
+    const AnimusWaitEventIn oIn = { u32TimeoutMs, 0 };
+    DWORD dwRet = 0;
+    const bool bOk = Send_Ioctl(h, ANIMUS_IOCTL_WAIT_EVENT,
+                                &oIn, sizeof(oIn), &rOut, sizeof(rOut), dwRet);
+    if (bOwned) CloseHandle(h);
+    if (!bOk)                 return Result::WIN32_ERROR;
+    if (dwRet < sizeof(rOut)) return Result::BAD_REPLY;
+    return Result::OK;
+}
+
 Result Io_Port_Intercept(u16 u16Port, bool bEnable, HANDLE hDevice) {
     bool bOwned = false;
     HANDLE h = Resolve_Handle(hDevice, bOwned);
@@ -992,6 +1022,15 @@ ANIMUS_API int Animus_Debug_Continue() {
 ANIMUS_API int Animus_Debug_Status(AnimusDebugStatusOut* pOut) {
     if (!pOut) return static_cast<int>(animus::client::Result::BAD_REPLY);
     return static_cast<int>(animus::client::Debug_Status(*pOut));
+}
+
+ANIMUS_API int Animus_Single_Step(u32 u32VcpuIndex) {
+    return static_cast<int>(animus::client::Single_Step(u32VcpuIndex));
+}
+
+ANIMUS_API int Animus_Wait_For_Event(u32 u32TimeoutMs, AnimusWaitEventOut* pOut) {
+    if (!pOut) return static_cast<int>(animus::client::Result::BAD_REPLY);
+    return static_cast<int>(animus::client::Wait_For_Event(u32TimeoutMs, *pOut));
 }
 
 ANIMUS_API int Animus_Io_Port_Intercept(u16 u16Port, int bEnable) {

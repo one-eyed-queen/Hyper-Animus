@@ -597,6 +597,41 @@ NTSTATUS On_Device_Control(PDEVICE_OBJECT pDevice, PIRP pIrp) {
         break;
     }
 
+    // ---- SINGLE_STEP: run one guest instruction on an already-halted LP -------
+    case ANIMUS_IOCTL_SINGLE_STEP: {
+        if (ulInLen < sizeof(AnimusSingleStepIn)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
+        const auto oIn = *static_cast<const AnimusSingleStepIn*>(pBuf);
+        auto& rHv = Yggdrasil();
+        if (oIn.u32VcpuIndex >= rHv.Lp_Count()) { eNt = STATUS_INVALID_PARAMETER; break; }
+        auto* pDbgState = debug::Debug_Ctrl().Get_State(oIn.u32VcpuIndex);
+        if (!pDbgState || !pDbgState->u32Halted) { eNt = STATUS_INVALID_DEVICE_STATE; break; }
+        const Status s = debug::Debug_Ctrl().Dispatch_Task(
+            oIn.u32VcpuIndex, debug::HaltedTask::SINGLE_STEP, 0);
+        if (s != Status::OK) eNt = STATUS_UNSUCCESSFUL;
+        break;
+    }
+
+    // ---- WAIT_EVENT: block for the next Break_All()/single-step stop ---------
+    case ANIMUS_IOCTL_WAIT_EVENT: {
+        if (ulInLen < sizeof(AnimusWaitEventIn)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
+        if (ulOutLen < sizeof(AnimusWaitEventOut)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
+        const auto oIn = *static_cast<const AnimusWaitEventIn*>(pBuf);
+        debug::StopInfo oStop = {};
+        const Status s = debug::Debug_Ctrl().Wait_For_Stop(oStop, oIn.u32TimeoutMs);
+        auto* pOut = static_cast<AnimusWaitEventOut*>(pBuf);
+        *pOut = {};
+        if (s == Status::TIMEOUT) {
+            pOut->u32TimedOut = 1;
+        } else {
+            pOut->u32CoreId = oStop.u32CoreId;
+            pOut->u32Reason = static_cast<u32>(oStop.eReason);
+            pOut->u64Rip    = oStop.u64Rip;
+            pOut->u64Cr3    = oStop.u64Cr3;
+        }
+        ulWritten = sizeof(AnimusWaitEventOut);
+        break;
+    }
+
     // ---- CR_WRITE_INTERCEPT: toggle MOV-to-CR0/CR4 exiting --------------------
     case ANIMUS_IOCTL_CR_WRITE_INTERCEPT: {
         if (ulInLen < sizeof(AnimusCrWriteInterceptIn)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }

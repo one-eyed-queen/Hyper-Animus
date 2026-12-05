@@ -12,6 +12,7 @@ const char* Status_Name(Status eStatus) {
     case Status::OWNED_BY_OTHER_HV:    return "OWNED_BY_OTHER_HV";
     case Status::OUT_OF_MEMORY:        return "OUT_OF_MEMORY";
     case Status::FAILED:               return "FAILED";
+    case Status::TIMEOUT:              return "TIMEOUT";
     default:                           return "?";
     }
 }
