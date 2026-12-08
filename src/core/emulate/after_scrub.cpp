@@ -4,6 +4,7 @@
 #include "../../platform/memory/memory_mapper.hpp"
 #include "../../platform/codex/codex.hpp"
 #include "../../platform/irql_guard.hpp"
+#include "../evade/syscall_scrub.hpp"
 
 namespace animus::emulate {
 
@@ -56,6 +57,7 @@ void AfterScrub::Arm(Vcpu& rVcpu, const AfterScrubPending& rPending) {
     rP.u64SyscallNum = rPending.u64SyscallNum;
     rP.u64OutPtr    = rPending.u64OutPtr;
     rP.u64OutLen    = rPending.u64OutLen;
+    rP.u64Arg0      = rPending.u64Arg0;
     rP.u64Cr3       = rPending.u64Cr3;
     rP.u64Pid       = rPending.u64Pid;
     rP.u64Tid       = rPending.u64Tid;
@@ -108,7 +110,49 @@ Status AfterScrub::Scrub(Vcpu& rVcpu) {
         return Status::OK;
     }
 
-    const ScrubClass eClass = Scrub_Class_For_Syscall(oPending.u64SyscallNum);
+    // NtQuerySystemInformation's output shape depends on its
+    // SystemInformationClass argument (u64Arg0), not its syscall number -
+    // route the classes evade::SyscallScrub knows need more than "zero
+    // the front" through its dedicated handlers instead of the generic
+    // syscall-number-keyed dispatch below. Gated on syscall == 0x5C
+    // (NtQuerySystemInformation) so a non-NQSI syscall whose arg0 just
+    // happens to be 35 or 103 doesn't get its unrelated output buffer
+    // overwritten with a kernel-debugger / code-integrity reply.
+    // Reuses the same ScrubClass bits in u32ClassMask so there is no
+    // second config surface for the caller to learn.
+    constexpr u64 SYSCALL_NT_QUERY_SYSTEM_INFORMATION = 0x5C;
+    if (oPending.u64SyscallNum == SYSCALL_NT_QUERY_SYSTEM_INFORMATION &&
+        evade::SyscallScrub::Has_Class_Scrub(oPending.u64Arg0)) {
+        const ScrubClass eArgClass = (oPending.u64Arg0 == evade::SYSTEM_INFO_CLASS_KERNEL_DEBUGGER)
+            ? ScrubClass::KERNEL_DEBUGGER_INFO : ScrubClass::CODE_INTEGRITY;
+        bool bClassEnabled;
+        {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&m_oLock, &oldIrql);
+            bClassEnabled = (m_oConfig.u32ClassMask & (1u << static_cast<u32>(eArgClass))) != 0;
+            KeReleaseSpinLock(&m_oLock, oldIrql);
+        }
+        if (!bClassEnabled) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&m_oLock, &oldIrql);
+            ++m_u64Dropped;
+            KeReleaseSpinLock(&m_oLock, oldIrql);
+            return Status::OK;
+        }
+        const Status eResult = evade::SyscallScrub::Scrub(oPending);
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&m_oLock, &oldIrql);
+        if (eResult == Status::OK) ++m_u64Applied; else ++m_u64Failures;
+        KeReleaseSpinLock(&m_oLock, oldIrql);
+        return eResult;
+    }
+
+    // oPending.u64Arg0 also disambiguates here: a syscall number alone
+    // doesn't say which SystemInformationClass the caller asked for, and
+    // blindly treating every NtQuerySystemInformation return as module-
+    // info zeroed the front of whatever buffer any OTHER class happened
+    // to hand back too.
+    const ScrubClass eClass = Scrub_Class_For_Syscall(oPending.u64SyscallNum, oPending.u64Arg0);
     if (eClass == ScrubClass::NONE) {
         KIRQL oldIrql;
         KeAcquireSpinLock(&m_oLock, &oldIrql);
@@ -232,10 +276,16 @@ Status AfterScrub::Scrub_Clean_Value(const AfterScrubPending& rPending) {
     return Status::OK;
 }
 
-ScrubClass Scrub_Class_For_Syscall(u64 u64SyscallNum) {
+ScrubClass Scrub_Class_For_Syscall(u64 u64SyscallNum, u64 u64Arg0) {
     switch (static_cast<u32>(u64SyscallNum)) {
-    case 0x5C:   // NtQuerySystemInformation -> module-list scrub class
-        return ScrubClass::SYSTEM_MODULE_INFO;
+    case 0x5C:   // NtQuerySystemInformation - arg0 is SystemInformationClass.
+                 // Only route to SYSTEM_MODULE_INFO when the caller actually
+                 // asked for SystemModuleInformation (11); every other class
+                 // either goes through evade::SyscallScrub's dedicated
+                 // handlers (see AfterScrub::Scrub) or isn't scrubbed at all -
+                 // zeroing an unrelated class's output here would corrupt
+                 // whatever that class actually returns.
+        return (u64Arg0 == 11) ? ScrubClass::SYSTEM_MODULE_INFO : ScrubClass::NONE;
     default:
         return ScrubClass::NONE;
     }

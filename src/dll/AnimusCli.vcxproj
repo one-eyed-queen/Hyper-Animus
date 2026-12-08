@@ -56,6 +56,8 @@
     <!-- Link client source directly so the CLI is a standalone .exe. -->
     <ClCompile Include="animus_cli.cpp" />
     <ClCompile Include="animus_client.cpp" />
+    <!-- Bytecode DSL compiler, called from animus_cli.cpp's `bytecode install` command. -->
+    <ClCompile Include="..\script\compiler.cpp" />
   </ItemGroup>
 
   <ItemGroup>

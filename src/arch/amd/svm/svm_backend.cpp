@@ -1114,6 +1114,12 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
             oVi.bWrite   = !!(rVmcb.oControl.u64ExitInfo1 & (1ull << 1));
             oVi.bExecute = !!(rVmcb.oControl.u64ExitInfo1 & (1ull << 4));
             oVi.bRead    = !oVi.bWrite && !oVi.bExecute;
+            // CS.RPL == CPL on x86-64, always. AMD has no hardware
+            // mode-based execute split (see ISlat::Has_Mode_Based_Execute),
+            // so HookKind::MBEC_* must decide allow/deny from this in
+            // software on every execute fault rather than trusting the
+            // NPT entry to already reflect the right answer for this CPL.
+            oVi.bUserMode = (rVmcb.oSave.oCs.u16Selector & 0x3) == 3;
 
             if (pState->pHookManager->Handle_Violation(oVi, *pState->pVcpu)) {
                 // ACTION_DENY: hook.cpp has no VMCB to inject into, so it
@@ -1337,6 +1343,7 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
                     oPending.u64SyscallNum = u64SyscallNum;
                     oPending.u64OutPtr   = pState->aGuestGprs[2];  // RDX = caller output buffer
                     oPending.u64OutLen   = pState->aGuestGprs[8];  // R8  = caller output length
+                    oPending.u64Arg0     = pState->aGuestGprs[10]; // R10 = syscall's own arg0
                     oPending.u64Cr3      = rVmcb.oSave.u64Cr3;
                     oPending.u64Pid      = u64Pid;
                     oPending.u64Tid      = u64Tid;

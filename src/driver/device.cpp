@@ -19,6 +19,7 @@
 #include "../core/spoof/shapeshift.hpp"
 #include "../core/serial/serial_log.hpp"
 #include "../core/script/expr.hpp"
+#include "../core/script/bytecode_slots.hpp"
 #include "../core/disasm/insn.hpp"
 #include "../core/idt/idt_guard.hpp"
 #include "../core/trace/exit_trace.hpp"
@@ -288,6 +289,42 @@ NTSTATUS On_Device_Control(PDEVICE_OBJECT pDevice, PIRP pIrp) {
             static_cast<Paddr>(pIn->u64GpaTarget),
             static_cast<hook::PagePerm>(pIn->u8Perms));
         if (eS != Status::OK) eNt = STATUS_UNSUCCESSFUL;
+        break;
+    }
+
+    // ---- HOOK_ADD_EX: add a kind-aware page hook (shadow content or CPL-gated) --
+    case ANIMUS_IOCTL_HOOK_ADD_EX: {
+        if (ulInLen < sizeof(AnimusHookAddExIn)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
+        auto* pHm = Yggdrasil().Backend() ? Yggdrasil().Backend()->Hook_Manager() : nullptr;
+        if (!pHm) { eNt = STATUS_NOT_SUPPORTED; break; }
+        const auto* pIn = static_cast<const AnimusHookAddExIn*>(pBuf);
+        const Paddr paTarget = static_cast<Paddr>(pIn->u64GpaTarget);
+        Status eS;
+        switch (pIn->u32Kind) {
+        case ANIMUS_HOOK_KIND_EXEC:
+            eS = pHm->Add_Shadow_Hook(paTarget, pIn->aContent, nullptr, nullptr,
+                                      hook::HookKind::EXEC);
+            break;
+        case ANIMUS_HOOK_KIND_WRITE_SHADOW:
+            eS = pHm->Add_Shadow_Hook(paTarget, pIn->aContent, nullptr, nullptr,
+                                      hook::HookKind::WRITE_SHADOW);
+            break;
+        case ANIMUS_HOOK_KIND_READ_SHADOW:
+            eS = pHm->Add_Shadow_Hook(paTarget, pIn->aContent, nullptr, nullptr,
+                                      hook::HookKind::READ_SHADOW);
+            break;
+        case ANIMUS_HOOK_KIND_MBEC_KERNEL_EXEC:
+            eS = pHm->Add_Mode_Exec_Hook(paTarget, hook::HookKind::MBEC_KERNEL_EXEC);
+            break;
+        case ANIMUS_HOOK_KIND_MBEC_USER_EXEC:
+            eS = pHm->Add_Mode_Exec_Hook(paTarget, hook::HookKind::MBEC_USER_EXEC);
+            break;
+        default:
+            eS = Status::FAILED;
+            break;
+        }
+        if (eS == Status::NOT_SUPPORTED) eNt = STATUS_NOT_SUPPORTED;
+        else if (eS != Status::OK) eNt = STATUS_UNSUCCESSFUL;
         break;
     }
 
@@ -588,6 +625,34 @@ NTSTATUS On_Device_Control(PDEVICE_OBJECT pDevice, PIRP pIrp) {
         break;
     }
 
+    // ---- DEBUG_CONTINUE_ONE: resume exactly one halted LP ----------------------
+    // Everything else stays halted - the GDB stub's `vCont;c:tid` needs
+    // exactly this, which Continue_All() alone can't express.
+    case ANIMUS_IOCTL_DEBUG_CONTINUE_ONE: {
+        if (ulInLen < sizeof(AnimusDebugContinueOneIn)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
+        const auto* pIn = static_cast<const AnimusDebugContinueOneIn*>(pBuf);
+        if (pIn->u32VcpuIndex >= Yggdrasil().Lp_Count()) { eNt = STATUS_INVALID_PARAMETER; break; }
+        debug::Debug_Ctrl().Continue_One(pIn->u32VcpuIndex);
+        break;
+    }
+
+    // ---- DEBUG_CORE_STATUS: per-LP halted bitmap --------------------------------
+    case ANIMUS_IOCTL_DEBUG_CORE_STATUS: {
+        static_assert(ANIMUS_DEBUG_MAX_LP == debug::MAX_LP_COUNT,
+                      "ANIMUS_DEBUG_MAX_LP must mirror debug::MAX_LP_COUNT");
+        if (ulOutLen < sizeof(AnimusDebugCoreStatusOut)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
+        auto* pOut = static_cast<AnimusDebugCoreStatusOut*>(pBuf);
+        RtlZeroMemory(pOut, sizeof(*pOut));
+        const u32 u32Lps = Yggdrasil().Lp_Count();
+        pOut->u32LpCount = u32Lps;
+        for (u32 i = 0; i < u32Lps && i < ANIMUS_DEBUG_MAX_LP; ++i) {
+            const auto* pState = debug::Debug_Ctrl().Get_State(i);
+            pOut->au32Halted[i] = (pState && pState->u32Halted) ? 1u : 0u;
+        }
+        ulWritten = sizeof(AnimusDebugCoreStatusOut);
+        break;
+    }
+
     // ---- DEBUG_STATUS: query break state ---------------------------------------
     case ANIMUS_IOCTL_DEBUG_STATUS: {
         if (ulOutLen < sizeof(AnimusDebugStatusOut)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
@@ -595,6 +660,22 @@ NTSTATUS On_Device_Control(PDEVICE_OBJECT pDevice, PIRP pIrp) {
         pOut->u32Broken = debug::Debug_Ctrl().Is_Broken() ? 1u : 0u;
         pOut->u32LpCount = Yggdrasil().Lp_Count();
         ulWritten = sizeof(AnimusDebugStatusOut);
+        break;
+    }
+
+    // ---- BYTECODE_INSTALL: install a bytecode filter program -------------------
+    case ANIMUS_IOCTL_BYTECODE_INSTALL: {
+        static_assert(ANIMUS_BYTECODE_MAX_PROGRAM == script::ANIMUS_BYTECODE_MAX_SIZE,
+                      "ANIMUS_BYTECODE_MAX_PROGRAM must mirror script::ANIMUS_BYTECODE_MAX_SIZE");
+        if (ulInLen < sizeof(AnimusBytecodeInstallIn)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
+        const auto* pIn = static_cast<const AnimusBytecodeInstallIn*>(pBuf);
+        if (pIn->u32ProgramSize == 0 || pIn->u32ProgramSize > ANIMUS_BYTECODE_MAX_PROGRAM) {
+            eNt = STATUS_INVALID_PARAMETER; break;
+        }
+        const int iSlot = script::Bytecode_Slots().Install(
+            pIn->u32TriggerKind, pIn->u32TriggerParam,
+            pIn->aProgram, pIn->u32ProgramSize);
+        if (iSlot < 0) { eNt = STATUS_INSUFFICIENT_RESOURCES; break; }
         break;
     }
 

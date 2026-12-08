@@ -30,6 +30,11 @@ struct ViolationInfo {
     bool  bRead;
     bool  bWrite;
     bool  bExecute;
+    // CS.RPL == CPL at the faulting instruction (architectural, read
+    // straight from the guest's CS selector by the vendor backend before
+    // Handle_Violation is called). Only HookKind::MBEC_KERNEL_EXEC/
+    // MBEC_USER_EXEC consult this - every other kind ignores it.
+    bool  bUserMode;
 };
 
 enum ViolationAction : u8 {
@@ -40,19 +45,67 @@ enum ViolationAction : u8 {
 
 using HookHandlerFn = ViolationAction(*)(const ViolationInfo& rInfo, void* pCtx);
 
+// What a hook entry actually does when its page is touched. EXEC is the
+// original (and only, until now) kind: execute-only steady state, a
+// classic "hidden hook" that serves patched code on fetch and real
+// content on read/write.
+//
+// WRITE_SHADOW and READ_SHADOW extend the same shadow-page machinery to
+// data instead of code: WRITE_SHADOW makes writes land on a throwaway
+// page instead of the real one (the guest believes the write succeeded;
+// nothing it reads back afterward ever reflects it) - implementable on
+// both vendors, since "not writable" is an independent bit on both EPT
+// and NPT. READ_SHADOW is the mirror (reads see decoy content, writes/
+// exec reach the real page) but needs an independently-clearable read
+// bit to deny reads alone without also blocking writes/exec - EPT has
+// one (see ISlat::Has_Execute_Only), NPT's Present bit does not, so
+// Add_Shadow_Hook rejects READ_SHADOW on AMD with Status::NOT_SUPPORTED
+// rather than faking it with an emulation path that doesn't exist here.
+//
+// MBEC_KERNEL_EXEC/MBEC_USER_EXEC gate execute by guest privilege level
+// instead of swapping content - see ISlat::Has_Mode_Based_Execute. Intel
+// enforces the split in hardware (the disallowed CPL faults, the allowed
+// one never does); AMD has no such control, so every execute faults and
+// HookManager decides allow/deny from ViolationInfo::bUserMode in
+// software, same single-step-then-restore shape as the AMD NX fallback
+// for HookKind::EXEC.
+enum class HookKind : u8 {
+    EXEC             = 0,
+    WRITE_SHADOW     = 1,
+    READ_SHADOW      = 2,
+    MBEC_KERNEL_EXEC = 3,
+    MBEC_USER_EXEC   = 4,
+};
+
 struct HookEntry {
     Paddr    paPage;
     PagePerm eOriginalPerms;
     PagePerm eCurrentPerms;
-    Paddr    paOriginalPage;    // shadow: original content (read-through)
-    Paddr    paHookedPage;      // shadow: hooked content (execute)
+    // For eKind == EXEC: paOriginalPage/paHookedPage are the original and
+    // patched content, swapped on read/write vs. execute.
+    // For eKind == WRITE_SHADOW/READ_SHADOW: paOriginalPage is the real
+    // page, paHookedPage is the decoy/throwaway page - which one is the
+    // steady-state target and which is the transient swap target depends
+    // on the kind (see Handle_Violation).
+    // Unused (both zero) for eKind == MBEC_KERNEL_EXEC/MBEC_USER_EXEC -
+    // those gate by CPL on the one real page, no second page involved.
+    Paddr    paOriginalPage;
+    Paddr    paHookedPage;
     void*    pOriginalVa;       // virtual address of original shadow
     void*    pHookedVa;         // virtual address of hooked shadow
+    HookKind eKind;
     bool     bActive;
     bool     bShadowed;         // true = classic EPT hook with shadow pages
-    // true = inverted AMD scheme (no execute-only SLAT). Steady state is
-    // paOriginalPage/RW; an execute fault swaps in paHookedPage/RX for one
-    // single-stepped instruction, then swaps back. See hook.cpp.
+    // For eKind == EXEC: true = inverted AMD scheme (no execute-only
+    // SLAT). Steady state is paOriginalPage/RW; an execute fault swaps in
+    // paHookedPage/RX for one single-stepped instruction, then swaps
+    // back. See hook.cpp.
+    // For eKind == MBEC_KERNEL_EXEC/MBEC_USER_EXEC: true = no hardware
+    // CPL-based execute split (AMD, or Intel without MBE active) - every
+    // execute faults and Handle_Violation decides allow/deny from
+    // ViolationInfo::bUserMode instead of hardware already having done
+    // it. false = Intel MBE is live; the entry's steady-state EPT_X/EPT_XU
+    // split already is the enforcement.
     bool     bAmdNxFallback;
     bool     bNeedsMtf;         // true = waiting for MTF to restore execute-only
     // v8 audit, "failed MTF restoration still leaves a protection hole":
@@ -94,8 +147,22 @@ public:
     Status Set_Page_Handler(Paddr paPage, HookHandlerFn pfnHandler, void* pCtx);
     void   Clear_Page_Handler(Paddr paPage);
 
+    // eKind defaults to EXEC, so every existing call site (positional
+    // Add_Shadow_Hook(target, content) or with a handler/ctx) keeps its
+    // current behavior unchanged. WRITE_SHADOW/READ_SHADOW install the
+    // same two-page shadow this always has; READ_SHADOW returns
+    // Status::NOT_SUPPORTED when the SLAT can't deny reads independently
+    // (see HookKind's own comment). pHookContent is the decoy content for
+    // WRITE_SHADOW/READ_SHADOW - what the write absorbs into, or what a
+    // read sees - not a code patch in those two kinds.
     Status Add_Shadow_Hook(Paddr paTarget, const void* pHookContent,
-                           HookHandlerFn pfnHandler = nullptr, void* pCtx = nullptr);
+                           HookHandlerFn pfnHandler = nullptr, void* pCtx = nullptr,
+                           HookKind eKind = HookKind::EXEC);
+
+    // MBEC_KERNEL_EXEC/MBEC_USER_EXEC only - no shadow content, this just
+    // restricts which CPL may fetch from the one real page. See HookKind.
+    Status Add_Mode_Exec_Hook(Paddr paTarget, HookKind eKind,
+                              HookHandlerFn pfnHandler = nullptr, void* pCtx = nullptr);
 
     Status Remove_Hook(Paddr paTarget);
 

@@ -877,3 +877,78 @@ struct AnimusWaitEventOut {
     u64 u64Rip;
     u64 u64Cr3;
 };
+
+// ---- Extended page hook (kind-aware: shadow content or CPL-gated exec) --------
+// ANIMUS_IOCTL_HOOK_ADD only ever called Set_Page_Permissions - a single
+// page's R/W/X bits, no content to swap. This is the richer install path
+// for hook::HookManager::Add_Shadow_Hook/Add_Mode_Exec_Hook (see
+// core/hook/hook.hpp's HookKind for what each kind actually does).
+#define ANIMUS_IOCTL_HOOK_ADD_EX ANIMUS_IOCTL(0x8F0)
+
+#define ANIMUS_HOOK_KIND_EXEC             0
+#define ANIMUS_HOOK_KIND_WRITE_SHADOW     1
+#define ANIMUS_HOOK_KIND_READ_SHADOW      2
+#define ANIMUS_HOOK_KIND_MBEC_KERNEL_EXEC 3
+#define ANIMUS_HOOK_KIND_MBEC_USER_EXEC   4
+
+#define ANIMUS_HOOK_CONTENT_SIZE 4096
+
+// aContent is the decoy/patch page content for EXEC/WRITE_SHADOW/
+// READ_SHADOW - ignored for the two MBEC_* kinds, which gate execute by
+// CPL on the one real page instead of swapping content (see HookKind).
+struct AnimusHookAddExIn {
+    u64 u64GpaTarget;
+    u32 u32Kind;          // ANIMUS_HOOK_KIND_*
+    u32 _pad;
+    u8  aContent[ANIMUS_HOOK_CONTENT_SIZE];
+};
+
+// ---- Per-core debug status / continue (GDB multi-thread support) -------------
+// ANIMUS_IOCTL_DEBUG_STATUS only ever reported whether the system as a
+// whole is broken, not which individual LPs are halted right now - no way
+// to answer GDB's qfThreadInfo/'T' ("is thread N stopped?") honestly.
+// ANIMUS_IOCTL_DEBUG_CONTINUE only ever resumed every halted LP at once -
+// no way to implement GDB's `vCont;c:tid` (resume exactly one thread,
+// leave the rest halted). Both are additive: existing DEBUG_STATUS/
+// DEBUG_CONTINUE callers are unaffected.
+#define ANIMUS_IOCTL_DEBUG_CORE_STATUS   ANIMUS_IOCTL(0x8F1)
+#define ANIMUS_IOCTL_DEBUG_CONTINUE_ONE  ANIMUS_IOCTL(0x8F2)
+
+// Mirrors core/debug/debug_state.hpp's MAX_LP_COUNT - that header is
+// ntddk.h-gated kernel-only, so this is its own copy; kept in lockstep by
+// a static_assert in driver/device.cpp.
+#define ANIMUS_DEBUG_MAX_LP 256
+
+struct AnimusDebugCoreStatusOut {
+    u32 u32LpCount;
+    u32 _pad;
+    u32 au32Halted[ANIMUS_DEBUG_MAX_LP];   // 1 = this LP is currently halted
+};
+
+struct AnimusDebugContinueOneIn {
+    u32 u32VcpuIndex;
+    u32 _pad;
+};
+
+// ---- Bytecode DSL (Track 4C) ------------------------------------------------
+// Install a compiled bytecode program into a trigger slot on the driver
+// side. The program runs inside the exit handler whenever the trigger
+// fires (hook hit, hwbp hit, specific exit reason). The result of RET
+// (nonzero = "pass event to user mode", zero = "swallow silently") is
+// used as a lightweight filter to reduce IOCTL round-trips for high-
+// frequency events the caller only wants a subset of.
+#define ANIMUS_IOCTL_BYTECODE_INSTALL ANIMUS_IOCTL(0x8F3)
+
+#define ANIMUS_BYTECODE_MAX_PROGRAM 4096
+
+#define ANIMUS_BYTECODE_TRIGGER_HOOK    0   // fires on hook-id match
+#define ANIMUS_BYTECODE_TRIGGER_HWBP    1   // fires on hw breakpoint slot match
+#define ANIMUS_BYTECODE_TRIGGER_EXIT    2   // fires on raw exit-reason match
+
+struct AnimusBytecodeInstallIn {
+    u32 u32TriggerKind;        // ANIMUS_BYTECODE_TRIGGER_*
+    u32 u32TriggerParam;       // hook-id / hwbp-slot / exit-reason value
+    u32 u32ProgramSize;        // bytes of aProgram actually used
+    u32 _pad;
+    u8  aProgram[ANIMUS_BYTECODE_MAX_PROGRAM];
+};

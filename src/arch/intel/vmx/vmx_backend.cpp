@@ -345,6 +345,11 @@ public:
             m_bHasDescExit = !!(u32May1 & CPU_BASED2_DESC_TABLE_EXIT);
             m_bHasPml  = !!(u32May1 & CPU_BASED2_ENABLE_PML) && m_bHasEpt;
             m_bHasMbec   = !!(u32May1 & CPU_BASED2_MBEC) && m_bHasEpt;
+            // m_oEpt has no VMCS of its own to read CPU_BASED2_MBEC back
+            // from - told directly so Map_Page_Perm_Split_Exec knows
+            // whether hardware is actually consulting EPT_XU (see
+            // ept.hpp's Set_Mode_Based_Execute comment).
+            m_oEpt.Set_Mode_Based_Execute(m_bHasMbec);
             m_bHasVmfunc    = !!(u32May1 & CPU_BASED2_VMFUNC) && m_bHasEpt;
             m_bHasTscScale  = !!(u32May1 & CPU_BASED2_TSC_SCALING);
 
@@ -1701,6 +1706,7 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
                             oPending.u64SyscallNum = u64SyscallNum;
                             oPending.u64OutPtr   = pState->aGuestGprs[2];  // RDX = caller output buffer
                             oPending.u64OutLen   = pState->aGuestGprs[8];  // R8  = caller output length
+                            oPending.u64Arg0     = pState->aGuestGprs[10]; // R10 = syscall's own arg0
                             oPending.u64Cr3      = u64Cr3;
                             oPending.u64Pid      = u64Pid;
                             oPending.u64Tid      = u64Tid;
@@ -1889,6 +1895,11 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
             oVi.bRead    = !!(u64Qual & 1);
             oVi.bWrite   = !!(u64Qual & 2);
             oVi.bExecute = !!(u64Qual & 4);
+            // CS.RPL == CPL on x86-64, always - architectural guarantee,
+            // not a heuristic. Only HookKind::MBEC_* consults this.
+            u64 u64Cs = 0;
+            __vmx_vmread(VMCS_GUEST_CS_SEL, &u64Cs);
+            oVi.bUserMode = (u64Cs & 0x3) == 3;
 
             if (pState->pHookManager->Handle_Violation(oVi, *pState->pVcpu)) {
                 // ACTION_DENY: hook.cpp has no VMCS to inject into, so it

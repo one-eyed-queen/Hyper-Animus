@@ -441,6 +441,23 @@ Result Hook_Add(u64 u64GpaTarget, u8 u8Perms, HANDLE hDevice) {
     return bOk ? Result::OK : Result::WIN32_ERROR;
 }
 
+Result Hook_Add_Ex(u64 u64GpaTarget, u32 u32Kind, const u8* pContent, HANDLE hDevice) {
+    bool bOwned = false;
+    HANDLE h = Resolve_Handle(hDevice, bOwned);
+    if (h == INVALID_HANDLE_VALUE)
+        return Result::WIN32_ERROR;
+    AnimusHookAddExIn oIn = {};
+    oIn.u64GpaTarget = u64GpaTarget;
+    oIn.u32Kind      = u32Kind;
+    if (pContent)
+        memcpy(oIn.aContent, pContent, sizeof(oIn.aContent));
+    DWORD dwRet = 0;
+    const bool bOk = Send_Ioctl(h, ANIMUS_IOCTL_HOOK_ADD_EX,
+                                &oIn, sizeof(oIn), nullptr, 0, dwRet);
+    if (bOwned) CloseHandle(h);
+    return bOk ? Result::OK : Result::WIN32_ERROR;
+}
+
 Result Hook_Del(u64 u64GpaTarget, HANDLE hDevice) {
     bool bOwned = false;
     HANDLE h = Resolve_Handle(hDevice, bOwned);
@@ -449,6 +466,27 @@ Result Hook_Del(u64 u64GpaTarget, HANDLE hDevice) {
     const AnimusHookDelIn oIn = { u64GpaTarget };
     DWORD dwRet = 0;
     const bool bOk = Send_Ioctl(h, ANIMUS_IOCTL_HOOK_DEL,
+                                &oIn, sizeof(oIn), nullptr, 0, dwRet);
+    if (bOwned) CloseHandle(h);
+    return bOk ? Result::OK : Result::WIN32_ERROR;
+}
+
+Result Bytecode_Install(u32 u32TriggerKind, u32 u32TriggerParam,
+                        const u8* pProgram, u32 u32ProgramSize,
+                        HANDLE hDevice) {
+    if (!pProgram || u32ProgramSize == 0 || u32ProgramSize > ANIMUS_BYTECODE_MAX_PROGRAM)
+        return Result::BAD_REPLY;
+    bool bOwned = false;
+    HANDLE h = Resolve_Handle(hDevice, bOwned);
+    if (h == INVALID_HANDLE_VALUE)
+        return Result::WIN32_ERROR;
+    AnimusBytecodeInstallIn oIn = {};
+    oIn.u32TriggerKind  = u32TriggerKind;
+    oIn.u32TriggerParam = u32TriggerParam;
+    oIn.u32ProgramSize  = u32ProgramSize;
+    memcpy(oIn.aProgram, pProgram, u32ProgramSize);
+    DWORD dwRet = 0;
+    const bool bOk = Send_Ioctl(h, ANIMUS_IOCTL_BYTECODE_INSTALL,
                                 &oIn, sizeof(oIn), nullptr, 0, dwRet);
     if (bOwned) CloseHandle(h);
     return bOk ? Result::OK : Result::WIN32_ERROR;
@@ -685,6 +723,33 @@ Result Debug_Status(AnimusDebugStatusOut& rOut, HANDLE hDevice) {
     if (!bOk)                  return Result::WIN32_ERROR;
     if (dwRet < sizeof(rOut)) return Result::BAD_REPLY;
     return Result::OK;
+}
+
+Result Debug_Core_Status(AnimusDebugCoreStatusOut& rOut, HANDLE hDevice) {
+    bool bOwned = false;
+    HANDLE h = Resolve_Handle(hDevice, bOwned);
+    if (h == INVALID_HANDLE_VALUE)
+        return Result::WIN32_ERROR;
+    DWORD dwRet = 0;
+    const bool bOk = Send_Ioctl(h, ANIMUS_IOCTL_DEBUG_CORE_STATUS,
+                                nullptr, 0, &rOut, sizeof(rOut), dwRet);
+    if (bOwned) CloseHandle(h);
+    if (!bOk)                  return Result::WIN32_ERROR;
+    if (dwRet < sizeof(rOut)) return Result::BAD_REPLY;
+    return Result::OK;
+}
+
+Result Debug_Continue_One(u32 u32VcpuIndex, HANDLE hDevice) {
+    bool bOwned = false;
+    HANDLE h = Resolve_Handle(hDevice, bOwned);
+    if (h == INVALID_HANDLE_VALUE)
+        return Result::WIN32_ERROR;
+    const AnimusDebugContinueOneIn oIn = { u32VcpuIndex, 0 };
+    DWORD dwRet = 0;
+    const bool bOk = Send_Ioctl(h, ANIMUS_IOCTL_DEBUG_CONTINUE_ONE,
+                                &oIn, sizeof(oIn), nullptr, 0, dwRet);
+    if (bOwned) CloseHandle(h);
+    return bOk ? Result::OK : Result::WIN32_ERROR;
 }
 
 Result Single_Step(u32 u32VcpuIndex, HANDLE hDevice) {
@@ -944,8 +1009,18 @@ ANIMUS_API int Animus_Hook_Add(u64 u64GpaTarget, u8 u8Perms) {
     return static_cast<int>(animus::client::Hook_Add(u64GpaTarget, u8Perms));
 }
 
+ANIMUS_API int Animus_Hook_Add_Ex(u64 u64GpaTarget, u32 u32Kind, const u8* pContent) {
+    return static_cast<int>(animus::client::Hook_Add_Ex(u64GpaTarget, u32Kind, pContent));
+}
+
 ANIMUS_API int Animus_Hook_Del(u64 u64GpaTarget) {
     return static_cast<int>(animus::client::Hook_Del(u64GpaTarget));
+}
+
+ANIMUS_API int Animus_Bytecode_Install(u32 u32TriggerKind, u32 u32TriggerParam,
+                                       const u8* pProgram, u32 u32ProgramSize) {
+    return static_cast<int>(animus::client::Bytecode_Install(
+        u32TriggerKind, u32TriggerParam, pProgram, u32ProgramSize));
 }
 
 ANIMUS_API int Animus_Hook_Query(u64 u64GpaTarget, AnimusHookQueryOut* pOut) {
@@ -1027,6 +1102,15 @@ ANIMUS_API int Animus_Debug_Continue() {
 ANIMUS_API int Animus_Debug_Status(AnimusDebugStatusOut* pOut) {
     if (!pOut) return static_cast<int>(animus::client::Result::BAD_REPLY);
     return static_cast<int>(animus::client::Debug_Status(*pOut));
+}
+
+ANIMUS_API int Animus_Debug_Core_Status(AnimusDebugCoreStatusOut* pOut) {
+    if (!pOut) return static_cast<int>(animus::client::Result::BAD_REPLY);
+    return static_cast<int>(animus::client::Debug_Core_Status(*pOut));
+}
+
+ANIMUS_API int Animus_Debug_Continue_One(u32 u32VcpuIndex) {
+    return static_cast<int>(animus::client::Debug_Continue_One(u32VcpuIndex));
 }
 
 ANIMUS_API int Animus_Single_Step(u32 u32VcpuIndex) {

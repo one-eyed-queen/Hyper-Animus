@@ -93,8 +93,14 @@
     <ClCompile Include="..\core\emulate\syscall_log.cpp" />
     <ClCompile Include="..\core\emulate\after_scrub.cpp" />
     <ClCompile Include="..\core\evade\evade.cpp" />
+    <ClCompile Include="..\core\evade\syscall_scrub.cpp" />
+    <ClCompile Include="..\core\script\bytecode_vm.cpp" />
+    <ClCompile Include="..\core\script\bytecode_intrinsics.cpp" />
+    <ClCompile Include="..\core\script\bytecode_slots.cpp" />
     <ClCompile Include="..\core\idt\idt_guard.cpp" />
     <ClCompile Include="..\core\trace\exit_trace.cpp" />
+    <ClCompile Include="..\core\trace\lbr.cpp" />
+    <ClCompile Include="..\core\log\ring.cpp" />
     <ClCompile Include="..\core\process\process_track.cpp" />
     <!-- core: spoof -->
     <ClCompile Include="..\core\spoof\shapeshift.cpp" />
@@ -173,9 +179,14 @@
     <ClInclude Include="..\core\emulate\syscall_log.hpp" />
     <ClInclude Include="..\core\emulate\after_scrub.hpp" />
     <ClInclude Include="..\core\evade\evade.hpp" />
+    <ClInclude Include="..\core\evade\syscall_scrub.hpp" />
+    <ClInclude Include="..\core\script\bytecode.hpp" />
+    <ClInclude Include="..\core\script\bytecode_slots.hpp" />
     <ClInclude Include="..\core\idt\idt_guard.hpp" />
     <ClInclude Include="..\core\trace\exit_trace.hpp" />
     <ClInclude Include="..\core\process\process_track.hpp" />
+    <ClInclude Include="..\core\trace\lbr.hpp" />
+    <ClInclude Include="..\core\log\ring.hpp" />
     <ClInclude Include="..\core\debug\callstack.hpp" />
     <!-- core: selftest -->
     <ClInclude Include="..\core\selftest\hw_validate.hpp" />

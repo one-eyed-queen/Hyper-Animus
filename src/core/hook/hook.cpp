@@ -142,6 +142,7 @@ Status HookManager::Set_Page_Permissions(Paddr paPage, PagePerm ePerms) {
         pEntry->paHookedPage = 0;
         pEntry->pOriginalVa = nullptr;
         pEntry->pHookedVa = nullptr;
+        pEntry->eKind = HookKind::EXEC;   // plain W^X entry, not a shadow/MBEC kind
         pEntry->bActive = true;
         pEntry->bShadowed = false;
         pEntry->bNeedsMtf = false;
@@ -196,8 +197,22 @@ void HookManager::Clear_Page_Handler(Paddr paPage) {
 }
 
 Status HookManager::Add_Shadow_Hook(Paddr paTarget, const void* pHookContent,
-                                     HookHandlerFn pfnHandler, void* pCtx) {
+                                     HookHandlerFn pfnHandler, void* pCtx,
+                                     HookKind eKind) {
     if (!m_pSlat || !pHookContent) return Status::FAILED;
+
+    // READ_SHADOW needs an independently-clearable read bit to deny reads
+    // alone without also blocking the writes/exec it's supposed to pass
+    // through - AMD's NPT Present bit has no such thing (see HookKind's
+    // comment). Reject up front rather than installing something that
+    // would behave like EXEC or WRITE_SHADOW under a name that promises
+    // neither.
+    if (eKind == HookKind::READ_SHADOW && !m_pSlat->Has_Execute_Only())
+        return Status::NOT_SUPPORTED;
+    // MBEC_* have no content to shadow - Add_Mode_Exec_Hook is their entry
+    // point, not this one.
+    if (eKind == HookKind::MBEC_KERNEL_EXEC || eKind == HookKind::MBEC_USER_EXEC)
+        return Status::FAILED;
 
     const Paddr paAligned = paTarget & ~0xFFFull;
 
@@ -247,13 +262,43 @@ Status HookManager::Add_Shadow_Hook(Paddr paTarget, const void* pHookContent,
         return Status::OUT_OF_MEMORY;
     }
 
-    // Intel: execute-only steady state on the hooked page. AMD can't
-    // express execute-only (ISlat::Has_Execute_Only), so it's inverted -
-    // clean page steady state, hooked page swapped in only for one
-    // single-stepped execute fault (Handle_Violation/Handle_Mtf_Restore).
-    const bool bAmdFallback = !m_pSlat->Has_Execute_Only();
-    const Paddr paSteadyTarget  = bAmdFallback ? paOrig : paHook;
-    const u8    u8SteadyPerms   = bAmdFallback ? SLAT_PERM_RW : SLAT_PERM_EXECUTE;
+    // Steady-state target/perms and the resulting PagePerm differ per
+    // kind - see HookKind's own comment for why each is shaped this way.
+    bool     bAmdFallback = false;
+    Paddr    paSteadyTarget = paOrig;
+    u8       u8SteadyPerms  = SLAT_PERM_RWX;
+    PagePerm eSteadyPagePerm = PERM_RWX;
+    switch (eKind) {
+    case HookKind::EXEC:
+        // Intel: execute-only steady state on the hooked page. AMD can't
+        // express execute-only, so it's inverted - clean page steady
+        // state, hooked page swapped in only for one single-stepped
+        // execute fault (Handle_Violation/Handle_Mtf_Restore).
+        bAmdFallback    = !m_pSlat->Has_Execute_Only();
+        paSteadyTarget  = bAmdFallback ? paOrig : paHook;
+        u8SteadyPerms   = bAmdFallback ? SLAT_PERM_RW : SLAT_PERM_EXECUTE;
+        eSteadyPagePerm = bAmdFallback ? PERM_RW : PERM_EXECUTE;
+        break;
+    case HookKind::WRITE_SHADOW:
+        // Real page; read/exec pass straight through. A write faults,
+        // lands on the decoy page for exactly one instruction, then this
+        // restores to the real page - the guest sees no fault, but the
+        // write never reaches real memory.
+        paSteadyTarget  = paOrig;
+        u8SteadyPerms   = SLAT_PERM_RX;
+        eSteadyPagePerm = PERM_RX;
+        break;
+    case HookKind::READ_SHADOW:
+    default:
+        // Mirror of WRITE_SHADOW: real page passes write/exec straight
+        // through, a read faults onto the decoy page for one
+        // instruction. Only reachable here when Has_Execute_Only() -
+        // rejected above otherwise.
+        paSteadyTarget  = paOrig;
+        u8SteadyPerms   = SLAT_PERM_WRITE | SLAT_PERM_EXECUTE;
+        eSteadyPagePerm = static_cast<PagePerm>(PERM_WRITE | PERM_EXECUTE);
+        break;
+    }
 
     Status e = m_pSlat->Map_Page_Perm(paAligned, paSteadyTarget, u8SteadyPerms);
     if (e != Status::OK) {
@@ -266,11 +311,12 @@ Status HookManager::Add_Shadow_Hook(Paddr paTarget, const void* pHookContent,
     HookEntry& rEntry = (iFree != ~0u) ? m_aHooks[iFree] : m_aHooks[m_u32Count++];
     rEntry.paPage          = paAligned;
     rEntry.eOriginalPerms  = PERM_RWX;
-    rEntry.eCurrentPerms   = bAmdFallback ? PERM_RW : PERM_EXECUTE;
+    rEntry.eCurrentPerms   = eSteadyPagePerm;
     rEntry.paOriginalPage  = paOrig;
     rEntry.paHookedPage    = paHook;
     rEntry.pOriginalVa     = pOrigVa;
     rEntry.pHookedVa       = pHookVa;
+    rEntry.eKind           = eKind;
     rEntry.bActive         = true;
     rEntry.bShadowed       = true;
     rEntry.bAmdNxFallback  = bAmdFallback;
@@ -292,6 +338,83 @@ Status HookManager::Add_Shadow_Hook(Paddr paTarget, const void* pHookContent,
 
     ANIMUS_INFO("hook: shadow hook at GPA 0x%llx (orig=0x%llx hook=0x%llx)",
              paAligned, paOrig, paHook);
+    return Status::OK;
+}
+
+Status HookManager::Add_Mode_Exec_Hook(Paddr paTarget, HookKind eKind,
+                                        HookHandlerFn pfnHandler, void* pCtx) {
+    if (!m_pSlat) return Status::FAILED;
+    if (eKind != HookKind::MBEC_KERNEL_EXEC && eKind != HookKind::MBEC_USER_EXEC)
+        return Status::FAILED;
+
+    const Paddr paAligned   = paTarget & ~0xFFFull;
+    const bool  bKernelExec = (eKind == HookKind::MBEC_KERNEL_EXEC);
+    const bool  bUserExec   = (eKind == HookKind::MBEC_USER_EXEC);
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_oLock, &oldIrql);
+
+    if (Find_Hook(paAligned)) {
+        KeReleaseSpinLock(&m_oLock, oldIrql);
+        return Status::ALREADY_RUNNING;
+    }
+
+    const u32 iFree = Find_Free_Slot_Index();
+    if (iFree == ~0u && m_u32Count >= MAX_HOOKS) {
+        KeReleaseSpinLock(&m_oLock, oldIrql);
+        return Status::OUT_OF_MEMORY;
+    }
+
+    // Real split (Intel with MBE actually live): hardware denies the wrong
+    // CPL with zero fault overhead on the allowed one - steady state IS
+    // the enforcement, nothing for Handle_Violation to decide on the
+    // common path. Software fallback (AMD, or Intel without MBE active):
+    // no hardware CPL split exists, so every execute must fault and
+    // Handle_Violation decides from ViolationInfo::bUserMode instead - one
+    // real page, no shadow copy, steady state is simply non-executable.
+    const bool bHwSplit = m_pSlat->Has_Mode_Based_Execute();
+    Status e = bHwSplit
+        ? m_pSlat->Map_Page_Perm_Split_Exec(paAligned, paAligned, SLAT_PERM_RW,
+                                             bKernelExec, bUserExec)
+        : m_pSlat->Map_Page_Perm(paAligned, paAligned, SLAT_PERM_RW);
+    if (e != Status::OK) {
+        KeReleaseSpinLock(&m_oLock, oldIrql);
+        return e;
+    }
+
+    HookEntry& rEntry = (iFree != ~0u) ? m_aHooks[iFree] : m_aHooks[m_u32Count++];
+    rEntry.paPage          = paAligned;
+    rEntry.eOriginalPerms  = PERM_RWX;
+    rEntry.eCurrentPerms   = PERM_RW;
+    // Same physical page both "sides" - there is no content to swap, only
+    // a permission to toggle, so Remove_Hook/Destroy's shadow-page free
+    // (gated on bShadowed) correctly does nothing for this kind.
+    rEntry.paOriginalPage  = paAligned;
+    rEntry.paHookedPage    = paAligned;
+    rEntry.pOriginalVa     = nullptr;
+    rEntry.pHookedVa       = nullptr;
+    rEntry.eKind           = eKind;
+    rEntry.bActive         = true;
+    rEntry.bShadowed       = false;
+    // Reused here (see its own comment in hook.hpp) to mean "no hardware
+    // CPL split - the fault path must decide in software" for this kind,
+    // same as its original AMD-execute-only meaning for HookKind::EXEC.
+    rEntry.bAmdNxFallback  = !bHwSplit;
+    rEntry.bNeedsMtf       = false;
+    rEntry.bRestoreFailed  = false;
+    rEntry.pfnPageHandler  = nullptr;
+    rEntry.pPageHandlerCtx = nullptr;
+    rEntry.u32Generation++;   // invalidate any stale pending MTF
+
+    if (pfnHandler)
+        Set_Handler(pfnHandler, pCtx);
+
+    KeReleaseSpinLock(&m_oLock, oldIrql);
+
+    m_pSlat->Request_Invalidate();
+
+    ANIMUS_INFO("hook: mode-exec hook at GPA 0x%llx (kind=%u hw_split=%u)",
+             paAligned, static_cast<u32>(eKind), bHwSplit);
     return Status::OK;
 }
 
@@ -447,7 +570,7 @@ bool HookManager::Handle_Violation(const ViolationInfo& rInfo, Vcpu& rVcpu) {
         return true;
     }
 
-    if (rEntry.bShadowed && rEntry.bAmdNxFallback) {
+    if (rEntry.bShadowed && rEntry.eKind == HookKind::EXEC && rEntry.bAmdNxFallback) {
         // Inverted AMD scheme (see Add_Shadow_Hook). Execute fault = the
         // hook trigger, swap to the hooked page for one single-stepped
         // instruction. R/W fault here means one landed mid-window; swap
@@ -480,7 +603,118 @@ bool HookManager::Handle_Violation(const ViolationInfo& rInfo, Vcpu& rVcpu) {
         return true;
     }
 
-    if (rEntry.bShadowed) {
+    if (rEntry.bShadowed && (rEntry.eKind == HookKind::WRITE_SHADOW ||
+                             rEntry.eKind == HookKind::READ_SHADOW)) {
+        // Same single-step-then-restore shape as the AMD NX-fallback
+        // branch above, but the trigger access and the two permission
+        // sets are kind-specific: WRITE_SHADOW's trigger is a write (
+        // absorbed onto the decoy page, never reaching real memory);
+        // READ_SHADOW's trigger is a read (served from the decoy page
+        // instead of the real one). Whichever access isn't the trigger
+        // passes straight through in steady state and should not be
+        // reaching this function at all - landing here for it anyway
+        // means a fault arrived mid-window (the second documented race in
+        // Handle_Mtf_Restore's header comment); swap straight back to
+        // steady state without arming a fresh single-step, same as the
+        // AMD branch's non-trigger case.
+        const bool bWriteShadow = (rEntry.eKind == HookKind::WRITE_SHADOW);
+        const bool bTrigger     = bWriteShadow ? rInfo.bWrite : rInfo.bRead;
+        const Paddr paTarget    = bTrigger ? rEntry.paHookedPage : rEntry.paOriginalPage;
+        const u8    u8Perms     = bTrigger
+            ? (bWriteShadow ? SLAT_PERM_RW : SLAT_PERM_READ)
+            : (bWriteShadow ? SLAT_PERM_RX : (SLAT_PERM_WRITE | SLAT_PERM_EXECUTE));
+        const Status eMap = m_pSlat->Map_Page_Perm(paAligned, paTarget, u8Perms);
+        if (eMap != Status::OK) {
+            rVcpu.bPendingGpInject = true;
+            KeReleaseSpinLock(&m_oLock, oldIrql);
+            ANIMUS_ERR("hook: %s map failed at GPA 0x%llx (status=%s)",
+                       bWriteShadow ? "write-shadow" : "read-shadow",
+                       paAligned, Status_Name(eMap));
+            return true;
+        }
+        // Local flush plus generation bump - see the AMD NX-fallback
+        // branch above for why both are needed.
+        m_pSlat->Request_Invalidate();
+        m_pSlat->Invalidate();
+        if (bTrigger) {
+            rEntry.bNeedsMtf = true;
+            rVcpu.u32MtfPending = iIdx;
+            rVcpu.u32MtfPendingGen = rEntry.u32Generation;
+            ANIMUS_DEBUG("hook: %s fault at GPA 0x%llx RIP=0x%llx",
+                      bWriteShadow ? "write-shadow" : "read-shadow",
+                      paAligned, rInfo.u64Rip);
+        } else {
+            ANIMUS_DEBUG("hook: %s stray fault at GPA 0x%llx (mid-window)",
+                      bWriteShadow ? "write-shadow" : "read-shadow", paAligned);
+        }
+        KeReleaseSpinLock(&m_oLock, oldIrql);
+        return true;
+    }
+
+    if (rEntry.eKind == HookKind::MBEC_KERNEL_EXEC ||
+        rEntry.eKind == HookKind::MBEC_USER_EXEC) {
+        if (!rInfo.bExecute) {
+            // R/W fault on an MBEC entry is unexpected (both are always
+            // granted - see Add_Mode_Exec_Hook) and not this module's to
+            // resolve.
+            KeReleaseSpinLock(&m_oLock, oldIrql);
+            return false;
+        }
+
+        const bool bAllowedCpl = (rEntry.eKind == HookKind::MBEC_KERNEL_EXEC)
+            ? !rInfo.bUserMode   // kernel-exec: CPL0 is allowed, CPL3 is not
+            : rInfo.bUserMode;   // user-exec:   CPL3 is allowed, CPL0 is not
+
+        if (rEntry.bAmdNxFallback) {
+            // No hardware CPL split (AMD, or Intel without MBE active) -
+            // every execute faults regardless of CPL; software decides.
+            // Disallowed CPL: deny outright, same as ACTION_DENY below -
+            // there is nothing to single-step into.
+            if (!bAllowedCpl) {
+                rVcpu.bPendingGpInject = true;
+                KeReleaseSpinLock(&m_oLock, oldIrql);
+                ANIMUS_WARN("hook: mode-exec denied (CPL mismatch) at GPA 0x%llx RIP=0x%llx",
+                         paAligned, rInfo.u64Rip);
+                return true;
+            }
+            // Allowed CPL: grant RX for exactly one instruction, then the
+            // MTF restore below puts this back to non-executable. Same
+            // shape as the AMD NX-fallback EXEC branch's trigger case.
+            const Status eMap = m_pSlat->Map_Page_Perm(paAligned, paAligned, SLAT_PERM_RX);
+            if (eMap != Status::OK) {
+                rVcpu.bPendingGpInject = true;
+                KeReleaseSpinLock(&m_oLock, oldIrql);
+                ANIMUS_ERR("hook: mode-exec grant failed at GPA 0x%llx (status=%s)",
+                           paAligned, Status_Name(eMap));
+                return true;
+            }
+            m_pSlat->Request_Invalidate();
+            m_pSlat->Invalidate();
+            rEntry.bNeedsMtf = true;
+            rVcpu.u32MtfPending = iIdx;
+            rVcpu.u32MtfPendingGen = rEntry.u32Generation;
+            KeReleaseSpinLock(&m_oLock, oldIrql);
+            ANIMUS_DEBUG("hook: mode-exec allowed (software CPL check) at GPA 0x%llx",
+                      paAligned);
+            return true;
+        }
+
+        // Hardware MBE split is live - reaching Handle_Violation at all
+        // already means the disallowed CPL tried to fetch (the allowed
+        // one never faults). There is no "allow for one instruction"
+        // option here the way the software path has one: EPT_X/EPT_XU are
+        // this entry's permanent steady state, not something to
+        // temporarily relax without weakening the split for every other
+        // thread on the same CR3 that happens to share this LP's EPT
+        // between the fault and the restore. Deny.
+        rVcpu.bPendingGpInject = true;
+        KeReleaseSpinLock(&m_oLock, oldIrql);
+        ANIMUS_WARN("hook: mode-exec denied (hardware MBE) at GPA 0x%llx RIP=0x%llx",
+                 paAligned, rInfo.u64Rip);
+        return true;
+    }
+
+    if (rEntry.bShadowed && rEntry.eKind == HookKind::EXEC) {
         if (rInfo.bRead || rInfo.bWrite) {
             // Root mode: a direct flush is legal here and necessary, or the
             // retried access can hit the same stale translation.
@@ -633,14 +867,27 @@ bool HookManager::Handle_Mtf_Restore(Vcpu& rVcpu) {
     }
 
     Status eRestore;
-    if (rEntry.bShadowed && rEntry.bAmdNxFallback) {
+    if (rEntry.bShadowed && rEntry.eKind == HookKind::EXEC && rEntry.bAmdNxFallback) {
         // Inverted AMD scheme: restore to clean, non-executable.
         eRestore = m_pSlat->Map_Page_Perm(rEntry.paPage, rEntry.paOriginalPage,
                                           SLAT_PERM_RW);
-    } else if (rEntry.bShadowed) {
+    } else if (rEntry.bShadowed && rEntry.eKind == HookKind::EXEC) {
         eRestore = m_pSlat->Map_Page_Perm(rEntry.paPage, rEntry.paHookedPage,
                                           SLAT_PERM_EXECUTE);
+    } else if (rEntry.bShadowed && rEntry.eKind == HookKind::WRITE_SHADOW) {
+        // Steady state: real page, read+exec, no write.
+        eRestore = m_pSlat->Map_Page_Perm(rEntry.paPage, rEntry.paOriginalPage,
+                                          SLAT_PERM_RX);
+    } else if (rEntry.bShadowed && rEntry.eKind == HookKind::READ_SHADOW) {
+        // Steady state: real page, write+exec, no read.
+        eRestore = m_pSlat->Map_Page_Perm(rEntry.paPage, rEntry.paOriginalPage,
+                                          SLAT_PERM_WRITE | SLAT_PERM_EXECUTE);
     } else {
+        // Covers plain Set_Page_Permissions entries and the software-
+        // fallback MBEC_KERNEL_EXEC/MBEC_USER_EXEC kind: eCurrentPerms
+        // already holds the right steady-state value for both (PERM_RW -
+        // non-executable - for the MBEC software path; see
+        // Add_Mode_Exec_Hook).
         eRestore = m_pSlat->Set_Permissions(rEntry.paPage,
                                             static_cast<u8>(rEntry.eCurrentPerms));
     }

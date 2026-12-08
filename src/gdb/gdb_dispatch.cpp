@@ -78,11 +78,26 @@ std::string GdbDispatch::Handle(const std::string& rPayload, uintptr_t uSocket) 
     case 'M': return Handle_Write_Mem(rPayload.substr(1));
     case 'Z': return Handle_Insert_Bp(rPayload.substr(1));
     case 'z': return Handle_Remove_Bp(rPayload.substr(1));
-    case 's': return Handle_Step();
-    case 'c': return Handle_Continue(uSocket);
+    case 's': return Handle_Step(m_u32CurThread);
+    case 'c': return Handle_Continue(uSocket, m_u32CurThread, /*bOneOnly=*/false);
     case 'q': return Handle_Q(rPayload);
+    case 'H': return Handle_H(rPayload.substr(1));
+    case 'T': return Handle_T(rPayload.substr(1));
+    case 'v': return Handle_V(rPayload, uSocket);
     default:  return "";   // empty reply = "unsupported", not an error code
     }
+}
+
+// Cached per call rather than once at construction - the device may not
+// even be started yet when GdbDispatch is constructed (TUI/CLI loads the
+// stub before IOCTL_START), so a one-shot cache could freeze at "0 LPs"
+// forever. Falls back to vcpu 0 only (today's pre-multi-thread behavior)
+// when the query itself fails, rather than reporting zero threads.
+u32 GdbDispatch::Lp_Count() {
+    AnimusDebugCoreStatusOut oStatus = {};
+    if (animus::client::Debug_Core_Status(oStatus) != animus::client::Result::OK)
+        return 1;
+    return (oStatus.u32LpCount > 0) ? oStatus.u32LpCount : 1;
 }
 
 std::string GdbDispatch::Handle_Query_Mark() {
@@ -92,7 +107,7 @@ std::string GdbDispatch::Handle_Query_Mark() {
 
 std::string GdbDispatch::Handle_Read_Regs() {
     u8 aBuf[ANIMUS_TRAP_FRAME_SIZE] = {};
-    if (animus::client::Get_Trap_Frame(0, aBuf) != animus::client::Result::OK)
+    if (animus::client::Get_Trap_Frame(m_u32CurThread, aBuf) != animus::client::Result::OK)
         return "E01";
     const auto& f = *reinterpret_cast<const debug::KtrapFrame*>(aBuf);
 
@@ -134,7 +149,7 @@ std::string GdbDispatch::Handle_Read_Mem(const std::string& rArgs) {
     if (u64Len == 0 || u64Len > 4096) return "E01";
 
     AnimusReadGuestVirtOut oOut = {};
-    if (animus::client::Read_Guest_Virt(0, u64Addr, static_cast<u32>(u64Len), oOut) !=
+    if (animus::client::Read_Guest_Virt(m_u32CurThread, u64Addr, static_cast<u32>(u64Len), oOut) !=
         animus::client::Result::OK)
         return "E01";
     return Hex_Encode(oOut.aData, oOut.u32BytesRead);
@@ -153,7 +168,7 @@ std::string GdbDispatch::Handle_Write_Mem(const std::string& rArgs) {
     if (!Hex_Decode(rArgs.substr(uColon + 1), oData) || oData.size() != u64Len)
         return "E01";
 
-    if (animus::client::Write_Guest_Virt(0, u64Addr, oData.data(), static_cast<u32>(u64Len)) !=
+    if (animus::client::Write_Guest_Virt(m_u32CurThread, u64Addr, oData.data(), static_cast<u32>(u64Len)) !=
         animus::client::Result::OK)
         return "E01";
     return "OK";
@@ -213,11 +228,11 @@ std::string GdbDispatch::Handle_Remove_Bp(const std::string& rArgs) {
     return "E01";   // not one of ours
 }
 
-std::string GdbDispatch::Handle_Step() {
+std::string GdbDispatch::Handle_Step(u32 u32VcpuIndex) {
     // Single_Step's own IOCTL precondition is "this vcpu is already
     // halted" - let that failure surface rather than duplicating the
     // check here too.
-    if (animus::client::Single_Step(0) != animus::client::Result::OK)
+    if (animus::client::Single_Step(u32VcpuIndex) != animus::client::Result::OK)
         return "E01";
 
     AnimusWaitEventOut oEvt = {};
@@ -230,11 +245,14 @@ std::string GdbDispatch::Handle_Step() {
 
     m_bHaveStop = true;
     m_u32LastReason = oEvt.u32Reason;
+    m_u32LastStopCore = oEvt.u32CoreId;
     return Stop_Reply();
 }
 
-std::string GdbDispatch::Handle_Continue(uintptr_t uSocket) {
-    if (animus::client::Debug_Continue() != animus::client::Result::OK)
+std::string GdbDispatch::Handle_Continue(uintptr_t uSocket, u32 u32VcpuIndex, bool bOneOnly) {
+    const auto eStart = bOneOnly ? animus::client::Debug_Continue_One(u32VcpuIndex)
+                                 : animus::client::Debug_Continue();
+    if (eStart != animus::client::Result::OK)
         return "E01";
 
     // Short polling ticks, not one Wait_For_Event(0) - see gdb_server.hpp:
@@ -251,15 +269,106 @@ std::string GdbDispatch::Handle_Continue(uintptr_t uSocket) {
 
         m_bHaveStop = true;
         m_u32LastReason = oEvt.u32Reason;
+        m_u32LastStopCore = oEvt.u32CoreId;
         return Stop_Reply();
     }
 }
 
+// H<op><tid> — select thread for subsequent operations.
+// op: 'g' = register read/write, 'c' = step/continue.
+// tid: hex thread id (1-based vcpu+1), 0 = "pick any", -1 = "all".
+// We don't distinguish Hg/Hc targets — m_u32CurThread serves both.
+std::string GdbDispatch::Handle_H(const std::string& rArgs) {
+    if (rArgs.size() < 2) return "E01";
+    // rArgs[0] is 'g' or 'c'; rArgs[1..] is the tid in hex.
+    const std::string oTidStr = rArgs.substr(1);
+    const long long iTid = strtoll(oTidStr.c_str(), nullptr, 16);
+
+    if (iTid == 0) {
+        // "pick any" — keep current
+    } else if (iTid == -1) {
+        // "all threads" — keep current; bare 's'/'c' already drives one
+        // thread at a time, and vCont is the real multi-thread path.
+    } else {
+        const u32 u32Vcpu = static_cast<u32>(iTid - 1);
+        if (u32Vcpu >= Lp_Count()) return "E01";
+        m_u32CurThread = u32Vcpu;
+    }
+    return "OK";
+}
+
+// T<tid> — is thread alive?
+std::string GdbDispatch::Handle_T(const std::string& rArgs) {
+    const long long iTid = strtoll(rArgs.c_str(), nullptr, 16);
+    if (iTid <= 0) return "E01";
+    const u32 u32Vcpu = static_cast<u32>(iTid - 1);
+    if (u32Vcpu >= Lp_Count()) return "E01";
+    return "OK";
+}
+
+// vCont[?] and vCont[;action[:tid]]...
+// Supported actions: c (continue), s (step). C/S (with signal) not
+// supported — this hypervisor has no "inject signal N" primitive.
+std::string GdbDispatch::Handle_V(const std::string& rPayload, uintptr_t uSocket) {
+    // vCont? — report what we support
+    if (rPayload == "vCont?")
+        return "vCont;c;s";
+
+    if (rPayload.rfind("vCont;", 0) != 0)
+        return "";   // unknown v-packet
+
+    // Parse semicolon-delimited action list after "vCont;"
+    // Each action is <letter>[:<tid>]
+    // We handle one explicit-tid action plus an optional default action.
+    const std::string oBody = rPayload.substr(6);
+    char cAction = 0;
+    u32  u32Target = m_u32CurThread;
+    bool bHasTid = false;
+    char cDefault = 0;
+
+    size_t uPos = 0;
+    while (uPos < oBody.size()) {
+        const size_t uSemi = oBody.find(';', uPos);
+        const std::string oPart = oBody.substr(uPos, (uSemi == std::string::npos)
+            ? std::string::npos : uSemi - uPos);
+        uPos = (uSemi == std::string::npos) ? oBody.size() : uSemi + 1;
+
+        if (oPart.empty()) continue;
+        const char c = oPart[0];
+        if (c != 'c' && c != 's') return "E01";
+
+        const size_t uColon = oPart.find(':');
+        if (uColon != std::string::npos) {
+            const long long iTid = strtoll(oPart.c_str() + uColon + 1, nullptr, 16);
+            if (iTid <= 0) return "E01";
+            const u32 u32Vcpu = static_cast<u32>(iTid - 1);
+            if (u32Vcpu >= Lp_Count()) return "E01";
+            cAction = c;
+            u32Target = u32Vcpu;
+            bHasTid = true;
+        } else {
+            cDefault = c;
+        }
+    }
+
+    // If no explicit-tid action, use the default action on current thread
+    if (!bHasTid) {
+        if (cDefault == 0) return "E01";
+        cAction = cDefault;
+        u32Target = m_u32CurThread;
+    }
+
+    if (cAction == 's')
+        return Handle_Step(u32Target);
+
+    // 'c' — resume one thread only when an explicit tid was given and
+    // there's no default "continue all" trailing action.
+    const bool bOneOnly = bHasTid && cDefault == 0;
+    return Handle_Continue(uSocket, u32Target, bOneOnly);
+}
+
 std::string GdbDispatch::Handle_Q(const std::string& rPayload) {
     if (rPayload.rfind("qSupported", 0) == 0)
-        // Conservative PacketSize: Read/Write_Guest_Virt caps at 4096
-        // raw bytes and hex-encoding doubles that, so keep GDB's
-        // requests well under what a single `m`/`M` can actually carry.
         return "qXfer:features:read+;PacketSize=1000";
 
     static const std::string kXferPrefix = "qXfer:features:read:target.xml:";
@@ -278,16 +387,40 @@ std::string GdbDispatch::Handle_Q(const std::string& rPayload) {
         return (bMore ? "m" : "l") + oXml.substr(static_cast<size_t>(u64Offset), uTake);
     }
 
+    // qfThreadInfo — first batch of thread ids (one per LP)
+    if (rPayload == "qfThreadInfo") {
+        const u32 u32Lps = Lp_Count();
+        std::string oOut = "m";
+        for (u32 i = 0; i < u32Lps; ++i) {
+            if (i > 0) oOut += ',';
+            char aTid[16];
+            snprintf(aTid, sizeof(aTid), "%x", i + 1);
+            oOut += aTid;
+        }
+        return oOut;
+    }
+
+    // qsThreadInfo — subsequent batches (we sent everything in qf)
+    if (rPayload == "qsThreadInfo")
+        return "l";
+
+    // qC — return current thread id
+    if (rPayload == "qC") {
+        char aBuf[32];
+        snprintf(aBuf, sizeof(aBuf), "QC%x", m_u32LastStopCore + 1);
+        return aBuf;
+    }
+
     return "";   // unrecognized q - empty reply means "unsupported"
 }
 
 std::string GdbDispatch::Stop_Reply() {
-    // Always SIGTRAP - we don't yet distinguish breakpoint-hit from
-    // single-step from manual-break at the RSP signal level (that wants
-    // a `T05 <regnum>:<value>;...` reply with rip/sp pre-filled; future
-    // work). Plain `S05` is valid RSP and every frontend treats it as
-    // "stopped, go ask for state" regardless.
-    return "S05";
+    // T<signal>thread:<tid>; — the multi-thread stop reply. SIGTRAP (05)
+    // for all our stop reasons; GDB infers single-step vs breakpoint vs
+    // manual-break from its own state, not from different signal numbers.
+    char aBuf[64];
+    snprintf(aBuf, sizeof(aBuf), "T05thread:%x;", m_u32LastStopCore + 1);
+    return aBuf;
 }
 
 } // namespace animus::gdb

@@ -69,6 +69,34 @@ public:
     // verified capability changes this). See HookEntry::bAmdNxFallback.
     virtual bool Has_Execute_Only() const = 0;
 
+    // True when this SLAT format can independently gate execute access by
+    // guest privilege level - a supervisor-mode (CPL0) fetch and a user-mode
+    // (CPL3) fetch through the same physical page can be allowed/denied
+    // separately, in hardware, with no fault on the allowed side. Intel's
+    // EPT "mode-based execute control" (MBE) VM-execution control adds a
+    // second execute bit (XU) for user-mode linear addresses; nothing else
+    // here provides that, so the default is false.
+    virtual bool Has_Mode_Based_Execute() const { return false; }
+
+    // Map paGpa to paHpa, splitting execute permission by CPL when
+    // Has_Mode_Based_Execute() is true: bKernelExec gates CPL0 fetches,
+    // bUserExec gates CPL3 fetches, independently. u8BasePerms carries the
+    // non-execute bits (R/W); any SLAT_PERM_EXECUTE bit in it is ignored -
+    // the two bool parameters are authoritative for execute.
+    //
+    // Default (no hardware mode-based split): both exec params collapse to
+    // one hardware exec bit - a page executes at every CPL or none, exactly
+    // like Map_Page_Perm before this existed. A caller that wants genuine
+    // per-CPL gating without hardware support (AMD) must fault on every
+    // execute and decide in software - see hook::HookManager's AMD path for
+    // HookKind::MBEC_KERNEL_EXEC/MBEC_USER_EXEC.
+    virtual Status Map_Page_Perm_Split_Exec(Paddr paGpa, Paddr paHpa, u8 u8BasePerms,
+                                             bool bKernelExec, bool bUserExec) {
+        u8 u8Perms = u8BasePerms & ~SLAT_PERM_EXECUTE;
+        if (bKernelExec || bUserExec) u8Perms |= SLAT_PERM_EXECUTE;
+        return Map_Page_Perm(paGpa, paHpa, u8Perms);
+    }
+
 private:
     volatile LONG m_lInvalidateGen = 0;
 };

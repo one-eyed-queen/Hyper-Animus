@@ -64,7 +64,16 @@ Result Syscall_Hook_Disable(HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Drain_Syscall_Log(AnimusSyscallLogDrainOut& rOut, HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Hook_Enforce_Wx(u64 u64GpaBase, u64 u64Size, HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Hook_Add(u64 u64GpaTarget, u8 u8Perms, HANDLE hDevice = INVALID_HANDLE_VALUE);
+// pContent is ANIMUS_HOOK_CONTENT_SIZE bytes - the decoy/patch page for
+// ANIMUS_HOOK_KIND_EXEC/WRITE_SHADOW/READ_SHADOW; may be null for the two
+// ANIMUS_HOOK_KIND_MBEC_* kinds (ignored there - see HookKind in
+// core/hook/hook.hpp).
+Result Hook_Add_Ex(u64 u64GpaTarget, u32 u32Kind, const u8* pContent,
+                   HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Hook_Del(u64 u64GpaTarget, HANDLE hDevice = INVALID_HANDLE_VALUE);
+Result Bytecode_Install(u32 u32TriggerKind, u32 u32TriggerParam,
+                        const u8* pProgram, u32 u32ProgramSize,
+                        HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Hook_Query(u64 u64GpaTarget, AnimusHookQueryOut& rOut, HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Query_Exit_Stats(u32 u32VcpuIndex, AnimusExitStatsOut& rOut, HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Set_Exception_Bitmap(u32 u32Bitmap, HANDLE hDevice = INVALID_HANDLE_VALUE);
@@ -85,6 +94,8 @@ Result List_Hw_Bp(u32 u32VcpuIndex, AnimusListHwBpOut& rOut, HANDLE hDevice = IN
 Result Debug_Break(HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Debug_Continue(HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Debug_Status(AnimusDebugStatusOut& rOut, HANDLE hDevice = INVALID_HANDLE_VALUE);
+Result Debug_Core_Status(AnimusDebugCoreStatusOut& rOut, HANDLE hDevice = INVALID_HANDLE_VALUE);
+Result Debug_Continue_One(u32 u32VcpuIndex, HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Single_Step(u32 u32VcpuIndex, HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Wait_For_Event(u32 u32TimeoutMs, AnimusWaitEventOut& rOut, HANDLE hDevice = INVALID_HANDLE_VALUE);
 Result Io_Port_Intercept(u16 u16Port, bool bEnable, HANDLE hDevice = INVALID_HANDLE_VALUE);
@@ -131,6 +142,9 @@ ANIMUS_API int  Animus_Syscall_Hook_Disable();
 ANIMUS_API int  Animus_Drain_Syscall_Log(AnimusSyscallLogDrainOut* pOut);
 ANIMUS_API int  Animus_Hook_Enforce_Wx(u64 u64GpaBase, u64 u64Size);
 ANIMUS_API int  Animus_Hook_Add(u64 u64GpaTarget, u8 u8Perms);
+ANIMUS_API int  Animus_Hook_Add_Ex(u64 u64GpaTarget, u32 u32Kind, const u8* pContent);
+ANIMUS_API int  Animus_Bytecode_Install(u32 u32TriggerKind, u32 u32TriggerParam,
+                                        const u8* pProgram, u32 u32ProgramSize);
 ANIMUS_API int  Animus_Hook_Del(u64 u64GpaTarget);
 ANIMUS_API int  Animus_Hook_Query(u64 u64GpaTarget, AnimusHookQueryOut* pOut);
 ANIMUS_API int  Animus_Query_Exit_Stats(u32 u32VcpuIndex, AnimusExitStatsOut* pOut);
@@ -148,6 +162,8 @@ ANIMUS_API int  Animus_List_Hw_Bp(u32 u32VcpuIndex, AnimusListHwBpOut* pOut);
 ANIMUS_API int  Animus_Debug_Break();
 ANIMUS_API int  Animus_Debug_Continue();
 ANIMUS_API int  Animus_Debug_Status(AnimusDebugStatusOut* pOut);
+ANIMUS_API int  Animus_Debug_Core_Status(AnimusDebugCoreStatusOut* pOut);
+ANIMUS_API int  Animus_Debug_Continue_One(u32 u32VcpuIndex);
 ANIMUS_API int  Animus_Single_Step(u32 u32VcpuIndex);
 ANIMUS_API int  Animus_Wait_For_Event(u32 u32TimeoutMs, AnimusWaitEventOut* pOut);
 ANIMUS_API int  Animus_Io_Port_Intercept(u16 u16Port, int bEnable);

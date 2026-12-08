@@ -77,7 +77,16 @@ Status EptSlat::Build_Identity_Map() {
             const Paddr pa2mb = (static_cast<u64>(iGb) << 30) |
                                 (static_cast<u64>(j)   << 21);
             const u8 u8Mt = oMtrr.Query_Type(pa2mb);
-            pPd[j] = (pa2mb & 0x000FFFFF'FFE00000ull) | EPT_RWX | Ept_Mt(u8Mt) | EPT_LARGE;
+            // EPT_XU alongside EPT_X: CPU_BASED2_MBEC may be requested
+            // later purely because the CPU supports it (see
+            // vmx_backend.cpp), independent of whether any caller ever
+            // installs a HookKind::MBEC_* split. Once that control is
+            // live, every EPT leaf's bit 10 is consulted for user-mode
+            // fetches - an identity-map page with X=1,XU=0 would silently
+            // deny every CPL3 execute system-wide. Setting both here keeps
+            // "normal" pages behaving exactly like pre-MBEC EPT (execute
+            // allowed at every CPL) until something explicitly narrows it.
+            pPd[j] = (pa2mb & 0x000FFFFF'FFE00000ull) | EPT_RWX | EPT_XU | Ept_Mt(u8Mt) | EPT_LARGE;
         }
     }
 
@@ -111,7 +120,7 @@ Status EptSlat::Map_Page(Paddr paGpa, Paddr paHpa) {
 
         const Paddr pa2mb = pPd[u32PdIdx] & 0x000FFFFF'FFE00000ull;
         for (u32 i = 0; i < 512; ++i)
-            pPt[i] = (pa2mb + (static_cast<u64>(i) << 12)) | EPT_RWX | u64Mt;
+            pPt[i] = (pa2mb + (static_cast<u64>(i) << 12)) | EPT_RWX | EPT_XU | u64Mt;
 
         pPd[u32PdIdx] = (paPt & 0x000FFFFF'FFFFF000ull) | EPT_RWX;
     }
@@ -120,7 +129,7 @@ Status EptSlat::Map_Page(Paddr paGpa, Paddr paHpa) {
     u64* pPt = Virt_For_Phys(paPtPhys);
     if (!pPt) return Status::FAILED;
 
-    pPt[u32PtIdx] = (paHpa & 0x000FFFFF'FFFFF000ull) | EPT_RWX | (pPt[u32PtIdx] & EPT_MT_MASK);
+    pPt[u32PtIdx] = (paHpa & 0x000FFFFF'FFFFF000ull) | EPT_RWX | EPT_XU | (pPt[u32PtIdx] & EPT_MT_MASK);
     return Status::OK;
 }
 
@@ -146,7 +155,7 @@ Status EptSlat::Map_Page_Perm(Paddr paGpa, Paddr paHpa, u8 u8Perms) {
 
         const Paddr pa2mb = pPd[u32PdIdx] & 0x000FFFFF'FFE00000ull;
         for (u32 i = 0; i < 512; ++i)
-            pPt[i] = (pa2mb + (static_cast<u64>(i) << 12)) | EPT_RWX | u64Mt;
+            pPt[i] = (pa2mb + (static_cast<u64>(i) << 12)) | EPT_RWX | EPT_XU | u64Mt;
 
         pPd[u32PdIdx] = (paPt & 0x000FFFFF'FFFFF000ull) | EPT_RWX;
     }
@@ -158,7 +167,56 @@ Status EptSlat::Map_Page_Perm(Paddr paGpa, Paddr paHpa, u8 u8Perms) {
     u64 u64Flags = pPt[u32PtIdx] & EPT_MT_MASK;
     if (u8Perms & SLAT_PERM_READ)    u64Flags |= EPT_R;
     if (u8Perms & SLAT_PERM_WRITE)   u64Flags |= EPT_W;
-    if (u8Perms & SLAT_PERM_EXECUTE) u64Flags |= EPT_X;
+    // Both exec bits together: SLAT_PERM_EXECUTE through this general
+    // entry point means "executable", full stop - the same thing it meant
+    // before EPT_XU existed. Only Map_Page_Perm_Split_Exec can set one
+    // without the other.
+    if (u8Perms & SLAT_PERM_EXECUTE) u64Flags |= EPT_X | EPT_XU;
+
+    pPt[u32PtIdx] = (paHpa & 0x000FFFFF'FFFFF000ull) | u64Flags;
+    return Status::OK;
+}
+
+Status EptSlat::Map_Page_Perm_Split_Exec(Paddr paGpa, Paddr paHpa, u8 u8BasePerms,
+                                          bool bKernelExec, bool bUserExec) {
+    if (!m_bMbecEnabled)
+        return ISlat::Map_Page_Perm_Split_Exec(paGpa, paHpa, u8BasePerms, bKernelExec, bUserExec);
+
+    if ((paGpa & 0xFFF) || (paHpa & 0xFFF))
+        return Status::FAILED;
+
+    const u32 u32GbIdx = static_cast<u32>(paGpa >> 30);
+    if (u32GbIdx >= m_u32GbCount)
+        return Status::NOT_SUPPORTED;
+
+    const u32 u32PdIdx = static_cast<u32>((paGpa >> 21) & 0x1FF);
+    const u32 u32PtIdx = static_cast<u32>((paGpa >> 12) & 0x1FF);
+
+    u64* pPd = m_apTables[2 + u32GbIdx];
+
+    if (pPd[u32PdIdx] & EPT_LARGE) {
+        const u64 u64Mt = pPd[u32PdIdx] & EPT_MT_MASK;
+
+        Paddr paPt = 0;
+        u64*  pPt  = Alloc_Page(paPt);
+        if (!pPt) return Status::OUT_OF_MEMORY;
+
+        const Paddr pa2mb = pPd[u32PdIdx] & 0x000FFFFF'FFE00000ull;
+        for (u32 i = 0; i < 512; ++i)
+            pPt[i] = (pa2mb + (static_cast<u64>(i) << 12)) | EPT_RWX | EPT_XU | u64Mt;
+
+        pPd[u32PdIdx] = (paPt & 0x000FFFFF'FFFFF000ull) | EPT_RWX;
+    }
+
+    const Paddr paPtPhys = pPd[u32PdIdx] & 0x000FFFFF'FFFFF000ull;
+    u64* pPt = Virt_For_Phys(paPtPhys);
+    if (!pPt) return Status::FAILED;
+
+    u64 u64Flags = pPt[u32PtIdx] & EPT_MT_MASK;
+    if (u8BasePerms & SLAT_PERM_READ)  u64Flags |= EPT_R;
+    if (u8BasePerms & SLAT_PERM_WRITE) u64Flags |= EPT_W;
+    if (bKernelExec) u64Flags |= EPT_X;
+    if (bUserExec)   u64Flags |= EPT_XU;
 
     pPt[u32PtIdx] = (paHpa & 0x000FFFFF'FFFFF000ull) | u64Flags;
     return Status::OK;
@@ -183,10 +241,15 @@ Status EptSlat::Set_Permissions(Paddr paGpa, u8 u8Perms) {
     u64* pPt = Virt_For_Phys(paPtPhys);
     if (!pPt) return Status::FAILED;
 
-    u64 u64Entry = pPt[u32PtIdx] & ~(EPT_R | EPT_W | EPT_X);  // preserves MT + PA
+    // Clears EPT_XU along with EPT_X (preserves MT + PA): a page that had
+    // an asymmetric MBEC split before this call (e.g. a HookKind::MBEC_*
+    // entry or a prior Map_Page_Perm_Split_Exec) must not keep a stale XU
+    // bit once a plain Set_Permissions() call is asking for this page's
+    // general-purpose permissions - same reasoning as Map_Page_Perm below.
+    u64 u64Entry = pPt[u32PtIdx] & ~(EPT_R | EPT_W | EPT_X | EPT_XU);
     if (u8Perms & SLAT_PERM_READ)    u64Entry |= EPT_R;
     if (u8Perms & SLAT_PERM_WRITE)   u64Entry |= EPT_W;
-    if (u8Perms & SLAT_PERM_EXECUTE) u64Entry |= EPT_X;
+    if (u8Perms & SLAT_PERM_EXECUTE) u64Entry |= EPT_X | EPT_XU;
 
     pPt[u32PtIdx] = u64Entry;
     return Status::OK;
@@ -212,6 +275,12 @@ u8 EptSlat::Get_Permissions(Paddr paGpa) const {
     u8 u8P = 0;
     if (e & EPT_R) u8P |= SLAT_PERM_READ;
     if (e & EPT_W) u8P |= SLAT_PERM_WRITE;
+    // PagePerm/SLAT_PERM_* predate the CPL split and have no bit for "user
+    // exec only" - reports the supervisor-visible (EPT_X) side, which is
+    // what every caller except the MBEC hook path already assumes. A page
+    // with X=0,XU=1 (HookKind::MBEC_USER_EXEC) reports as non-executable
+    // here even though CPL3 can run it; query it through
+    // HookManager::Query_Permissions's owner if the XU side matters.
     if (e & EPT_X) u8P |= SLAT_PERM_EXECUTE;
     return u8P;
 }
