@@ -1,8 +1,8 @@
 # One binary for Intel and AMD
 
-A single `Animus.sys` and a single `Animus.dll` run on both Intel (VT-x) and
-AMD (SVM). No separate builds and no `#ifdef INTEL/AMD` no per vendor binaries.
-Here's how that holds up.
+One `Animus.sys`, one `Animus.dll`, and they run on both Intel (VT-x) and AMD
+(SVM). No separate builds, no `#ifdef INTEL/AMD` sprinkled everywhere, no
+per-vendor binaries to ship. Here's how it actually holds together.
 
 ## Runtime dispatch, compile-time union
 
@@ -11,8 +11,8 @@ Here's how that holds up.
   `CentaurHauls`/Zhaoxin go VMX; `AuthenticAMD` and `HygonGenuine` go SVM).
 - Selection happens once in `Create_Backend(vendor)`, which returns the
   `IVirtualization*` for this CPU. Everything in `core/` drives that interface,
-  so there is exactly one vendor neutral code path.
-- Vendor specific instructions (`VMXON`/`VMLAUNCH` vs `VMRUN`, `INVEPT` vs
+  so there's exactly one vendor-neutral code path.
+- Vendor-specific instructions (`VMXON`/`VMLAUNCH` vs `VMRUN`, `INVEPT` vs
   `INVLPGA`) live only inside the matching backend, which is only ever entered
   on the matching CPU. The wrong instruction never executes because the wrong
   backend is never built.
@@ -27,16 +27,18 @@ Here's how that holds up.
           IVirtualization*   <- core/ only ever sees this
 ```
 
-## Why it's safe
+## Why it's safe, not just convenient
 
-x86-64 bit is one ISA. VMX and SVM are disjoint instruction sets but both are plain
-machine code in the same binary and code you never jump to never runs; so
-carrying AMD's `VMRUN` path on an Intel box costs bytes not faults.
+x86-64 is one ISA. VMX and SVM are disjoint instruction sets, sure, but both are
+just plain machine code sitting in the same binary, and code you never jump to
+never runs. So carrying AMD's `VMRUN` path around on an Intel box costs you some
+bytes. Not faults.
 
-The one hard rule: never touch a vendor MSR or instruction outside its backend.
-Reading `VM_CR` (AMD) or `IA32_FEATURE_CONTROL` (Intel) has to sit behind the
-selected backend. A `#GP` on a bad MSR is a bugcheck. The `IVirtualization`
-boundary enforces that structurally.
+The one hard rule, and I mean hard: never touch a vendor MSR or instruction
+outside its backend. Reading `VM_CR` (AMD) or `IA32_FEATURE_CONTROL` (Intel) has
+to sit behind the selected backend, full stop. A `#GP` on a bad MSR is a
+bugcheck, and nobody wants to debug that. The `IVirtualization` boundary makes
+it structural so you can't get it wrong by accident.
 
 ## Feature detection is runtime too
 
@@ -63,6 +65,6 @@ binary goes from an old Haswell to a new EPYC with no rebuild.
 ## Takeaways
 
 - `Create_Backend()` is the single vendor fork; everything above it is neutral.
-- Gate every vendor MSR/instruction behind its backend; the one real safety rule.
+- Gate every vendor MSR/instruction behind its backend - the one real safety rule.
 - Probe features at runtime against the capability MSRs; don't bake a
-  model specific assumption into the binary.
+  model-specific assumption into the binary.

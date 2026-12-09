@@ -29,7 +29,7 @@
 namespace animus::emulate {
 
 // Upper bound on the caller-supplied scrubbed syscall-number set.
-constexpr u32 ANIMUS_AFTER_SCRUB_MAX_SYCALLS = 8;
+constexpr u32 kAfterScrubMaxSyscalls = 8;
 
 // Scrub classes selectable through AfterScrubConfig::u32ClassMask.
 enum class ScrubClass : u32 {
@@ -43,38 +43,21 @@ enum class ScrubClass : u32 {
 
 constexpr u32 SCRUB_CLASS_COUNT = static_cast<u32>(ScrubClass::NTSTATUS) + 1u;
 
-// Per-syscall scrub context, held on the owning VCPU while a scrub is owed.
-struct AfterScrubPending {
-    bool     bArmed     = false;
-    u64      u64SyscallNum = 0;
-    u64      u64OutPtr  = 0;
-    u64      u64OutLen  = 0;
-    // The syscall's own first argument (R10 at the `syscall` entry point -
-    // ntdll's stub moves RCX there before trapping, since `syscall`
-    // clobbers RCX). For NtQuerySystemInformation this is the
-    // SystemInformationClass value; core/evade/syscall_scrub.cpp switches
-    // on it to pick a scrub narrower than "zero the first 8 bytes".
-    // Meaningless for a syscall number syscall_scrub.cpp doesn't
-    // recognize - carried anyway so arming never has to guess which
-    // syscalls will want it later.
-    u64      u64Arg0    = 0;
-    u64      u64Cr3     = 0;
-    u64      u64Pid     = 0;
-    u64      u64Tid     = 0;
-    u32      u32CoreId  = 0;
-};
+// AfterScrubPending is defined in core/vcpu.hpp (included above) to break the
+// vcpu.hpp <-> after_scrub.hpp circular include. See the comment there.
+using animus::AfterScrubPending;
 
 struct AfterScrubConfig {
     bool     bEnabled                 = false;
     u32      u32ClassMask            = 0;
     u64      u64TargetPid           = 0;
     u32      u32ScrubbedSyscallCount = 0;
-    u32      au32ScrubbedSyscalls[ANIMUS_AFTER_SCRUB_MAX_SYCALLS] = {};
+    u32      au32ScrubbedSyscalls[kAfterScrubMaxSyscalls] = {};
 };
 
 class AfterScrub {
 public:
-    static Status Set_Config(const AfterScrubConfig& rCfg);
+    Status Set_Config(const AfterScrubConfig& rCfg);
     const AfterScrubConfig& Get_Config() const { return m_oConfig; }
 
     // True when the (syscall, pid, tid) pair falls inside the caller-
@@ -123,13 +106,9 @@ private:
 
 AfterScrub& After_Scrub();
 
-// Map a guest syscall number + its own first argument onto a scrub class.
-// The argument matters for NtQuerySystemInformation: the syscall number
-// alone says nothing about which SystemInformationClass was requested,
-// and that class is what actually determines the output's shape.
-// Caller-supplied syscall sets drive what gets scrubbed; unrecognized
-// (number, arg0) pairs map to ScrubClass::NONE (no scrub) and pass
-// through.
-ScrubClass Scrub_Class_For_Syscall(u64 u64SyscallNum, u64 u64Arg0);
+// Map a guest syscall number onto its scrub class. Caller-supplied syscall
+// sets drive what gets scrubbed; unknown numbers map to ScrubClass::NONE
+// (no scrub) and pass through.
+ScrubClass Scrub_Class_For_Syscall(u64 u64SyscallNum);
 
 } // namespace animus::emulate

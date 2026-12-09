@@ -75,7 +75,6 @@
 // Requires the driver to be loaded and the process to be run as Administrator.
 // Build: link against Animus.lib (the DLL import library).
 #include "animus_client.hpp"
-#include "../script/compiler.hpp"
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -563,7 +562,7 @@ static int Do_Insn(int argc, char* argv[], int iArg) {
         printf(" rex=0x%02x", oOut.u32Rex);
     if (oOut.u32Relative)
         printf(" rel=%lld",
-               static_cast<long long>(static_cast<s64>(oOut.u64Rel)));
+               static_cast<long long>(oOut.u64Rel));
     if (oOut.u32LockPrefix || oOut.u32Rep || oOut.u32Operand16 ||
         oOut.u32Address32) {
         printf(" prefix=%s%s%s%s",
@@ -800,122 +799,18 @@ static const char* Hook_Perms_To_String(u8 u8Perms, char (&rText)[8]) {
     return rText;
 }
 
-// ANIMUS_HOOK_KIND_* by name, or 0xFFFFFFFF if unrecognized.
-static u32 Hook_Kind_From_Text(const char* psz) {
-    if (Cmd_Is(psz, "exec"))         return ANIMUS_HOOK_KIND_EXEC;
-    if (Cmd_Is(psz, "write-shadow")) return ANIMUS_HOOK_KIND_WRITE_SHADOW;
-    if (Cmd_Is(psz, "read-shadow"))  return ANIMUS_HOOK_KIND_READ_SHADOW;
-    if (Cmd_Is(psz, "mbec-kernel"))  return ANIMUS_HOOK_KIND_MBEC_KERNEL_EXEC;
-    if (Cmd_Is(psz, "mbec-user"))    return ANIMUS_HOOK_KIND_MBEC_USER_EXEC;
-    return 0xFFFFFFFFu;
-}
-
-static int Do_Bytecode(int argc, char* argv[], int iArg) {
-    // Usage: bytecode install <trigger> <param> <source-file>
-    //   trigger: hook | hwbp | exit
-    //   param: hook-id / hwbp-slot / exit-reason (hex)
-    //   source-file: path to a .bc source file (the small expression+if language)
-    if (iArg >= argc) {
-        printf("usage: bytecode install <hook|hwbp|exit> <param> <source-file>\n");
-        return 1;
-    }
-    if (strcmp(argv[iArg], "install") != 0) {
-        printf("usage: bytecode install <hook|hwbp|exit> <param> <source-file>\n");
-        return 1;
-    }
-    ++iArg;
-    if (iArg + 2 >= argc) {
-        printf("usage: bytecode install <hook|hwbp|exit> <param> <source-file>\n");
-        return 1;
-    }
-
-    u32 u32Kind = 0;
-    if (strcmp(argv[iArg], "hook") == 0)      u32Kind = ANIMUS_BYTECODE_TRIGGER_HOOK;
-    else if (strcmp(argv[iArg], "hwbp") == 0)  u32Kind = ANIMUS_BYTECODE_TRIGGER_HWBP;
-    else if (strcmp(argv[iArg], "exit") == 0)  u32Kind = ANIMUS_BYTECODE_TRIGGER_EXIT;
-    else { printf("unknown trigger kind: %s\n", argv[iArg]); return 1; }
-    ++iArg;
-
-    const u32 u32Param = static_cast<u32>(strtoull(argv[iArg], nullptr, 0));
-    ++iArg;
-
-    FILE* pFile = fopen(argv[iArg], "rb");
-    if (!pFile) { printf("cannot open %s\n", argv[iArg]); return 1; }
-    char aSrc[4096] = {};
-    const size_t uRead = fread(aSrc, 1, sizeof(aSrc) - 1, pFile);
-    fclose(pFile);
-    aSrc[uRead] = '\0';
-
-    const auto oResult = animus::script::Compile(aSrc);
-    if (!oResult.bOk) {
-        printf("compile error at offset %u: %s\n", oResult.u32ErrorPos, oResult.oError.c_str());
-        return 1;
-    }
-
-    printf("compiled %zu bytes of bytecode\n", oResult.oProgram.size());
-
-    const auto e = animus::client::Bytecode_Install(
-        u32Kind, u32Param,
-        oResult.oProgram.data(), static_cast<u32>(oResult.oProgram.size()));
-    if (e != animus::client::Result::OK) {
-        printf("install failed\n");
-        return 1;
-    }
-    printf("installed on trigger %s param 0x%x\n", argv[iArg - 2], u32Param);
-    return 0;
-}
-
 static int Do_Hook(int argc, char* argv[], int iArg) {
     // Usage:
     //   hook wx <base> <size>        enforce W^X on a GPA range
     //   hook add <gpa> <r|w|x|rx|rw|wx|rwx|none>
-    //   hook addex <gpa> <exec|write-shadow|read-shadow|mbec-kernel|mbec-user> [content-file]
     //   hook del <gpa>
     //   hook query <gpa>
     if (iArg >= argc) {
-        fputs("error: expected 'hook wx|add|addex|del|query'\n", stderr);
+        fputs("error: expected 'hook wx|add|del|query'\n", stderr);
         return 1;
     }
 
     const char* pszSub = argv[iArg];
-
-    if (Cmd_Is(pszSub, "addex")) {
-        if (iArg + 2 >= argc) {
-            fputs("error: hook addex requires <gpa> "
-                  "<exec|write-shadow|read-shadow|mbec-kernel|mbec-user> [content-file]\n",
-                  stderr);
-            return 1;
-        }
-        const u64 u64Gpa  = strtoull(argv[iArg + 1], nullptr, 0);
-        const u32 u32Kind = Hook_Kind_From_Text(argv[iArg + 2]);
-        if (u32Kind == 0xFFFFFFFFu) {
-            fprintf(stderr, "error: unknown hook kind '%s'\n", argv[iArg + 2]);
-            return 1;
-        }
-
-        u8 aContent[ANIMUS_HOOK_CONTENT_SIZE] = {};
-        const bool bNeedsContent = (u32Kind == ANIMUS_HOOK_KIND_EXEC ||
-                                    u32Kind == ANIMUS_HOOK_KIND_WRITE_SHADOW ||
-                                    u32Kind == ANIMUS_HOOK_KIND_READ_SHADOW);
-        if (bNeedsContent && iArg + 3 < argc) {
-            FILE* pF = fopen(argv[iArg + 3], "rb");
-            if (!pF) {
-                fprintf(stderr, "error: could not open content file '%s'\n", argv[iArg + 3]);
-                return 1;
-            }
-            fread(aContent, 1, sizeof(aContent), pF);
-            fclose(pF);
-        }
-
-        const Result r = animus::client::Hook_Add_Ex(u64Gpa, u32Kind, aContent);
-        if (r == Result::OK) {
-            printf("kind-aware hook set at GPA 0x%llx (kind=%s)\n",
-                   static_cast<unsigned long long>(u64Gpa), argv[iArg + 2]);
-            return 0;
-        }
-        Print_Win32_Error("Hook_Add_Ex");
-        return 1;
-    }
 
     if (Cmd_Is(pszSub, "wx")) {
         if (iArg + 2 >= argc) {
@@ -1570,6 +1465,10 @@ static int Do_ExitTrace(int argc, char* argv[], int iArg) {
     return 1;
 }
 
+// Defined further down; Do_Snapshot (an aggregate command) calls it before
+// its definition, so forward-declare it here.
+static int Do_Layers();
+
 static int Do_Snapshot() {
     puts("---- driver status ----");
     (void)Do_Status();
@@ -2022,7 +1921,6 @@ static void Print_Usage(const char* pszExe) {
         "  memdump <cr3> <va> <size> <file>\n"
         "  hook add <gpa> <r|w|x|rx|rw|wx|rwx|none>  |  hook del <gpa>\n"
         "  hook query <gpa>  |  hook wx <base> <size>\n"
-        "  hook addex <gpa> <exec|write-shadow|read-shadow|mbec-kernel|mbec-user> [file]\n"
         "  pml on | off | drain [count]      Intel PML dirty-page logging\n"
         "\n"
         "Intercepts\n"
@@ -2080,7 +1978,6 @@ int main(int argc, char* argv[]) {
     if (Cmd_Is(pszCmd, "process") || Cmd_Is(pszCmd, "brotherhood")) return Do_Process(argc, argv, 2);
     if (Cmd_Is(pszCmd, "syscall")) return Do_Syscall(argc, argv, 2);
     if (Cmd_Is(pszCmd, "hook"))    return Do_Hook(argc, argv, 2);
-    if (Cmd_Is(pszCmd, "bytecode")) return Do_Bytecode(argc, argv, 2);
     if (Cmd_Is(pszCmd, "exitstats")) return Do_ExitStats(argc, argv, 2);
     if (Cmd_Is(pszCmd, "exception")) return Do_Exception(argc, argv, 2);
     if (Cmd_Is(pszCmd, "intercept")) return Do_Intercept(argc, argv, 2);

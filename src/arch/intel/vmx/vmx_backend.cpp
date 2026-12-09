@@ -345,11 +345,6 @@ public:
             m_bHasDescExit = !!(u32May1 & CPU_BASED2_DESC_TABLE_EXIT);
             m_bHasPml  = !!(u32May1 & CPU_BASED2_ENABLE_PML) && m_bHasEpt;
             m_bHasMbec   = !!(u32May1 & CPU_BASED2_MBEC) && m_bHasEpt;
-            // m_oEpt has no VMCS of its own to read CPU_BASED2_MBEC back
-            // from - told directly so Map_Page_Perm_Split_Exec knows
-            // whether hardware is actually consulting EPT_XU (see
-            // ept.hpp's Set_Mode_Based_Execute comment).
-            m_oEpt.Set_Mode_Based_Execute(m_bHasMbec);
             m_bHasVmfunc    = !!(u32May1 & CPU_BASED2_VMFUNC) && m_bHasEpt;
             m_bHasTscScale  = !!(u32May1 & CPU_BASED2_TSC_SCALING);
 
@@ -1068,19 +1063,6 @@ public:
         return bFound;
     }
 
-    // BSOD failsafe, this processor only (see IVirtualization::
-    // Emergency_Devirtualize). Not Disable_On_Cpu: that does a cooperative
-    // Asm_Vmcall() round-trip and Pool_Alloc/Free, neither safe mid-crash.
-    void Emergency_Devirtualize() override {
-        if (!(cpu::Read_Cr4() & CR4_VMXE))
-            return;
-
-        // Best-effort - if VMXE is set but we're not really in VMX root
-        // operation, this faults. Accepted risk in an already-fatal path.
-        __vmx_off();
-        cpu::Write_Cr4(cpu::Read_Cr4() & ~CR4_VMXE);
-    }
-
 private:
     // Upserts (adds, or updates in place if u16Port is already present)
     // one entry in the persistent I/O port override table. Caller must
@@ -1196,18 +1178,18 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
         v.u64LastR14 = pState->aGuestGprs[14];  v.u64LastR15 = pState->aGuestGprs[15];
         v.u64LastRip = pState->u64GuestRip;     v.u64LastRflags = pState->u64GuestRflags;
         u64 u64Tmp = 0;
-        __vmx_vmread(VMCS_GUEST_CS_SEL, &u64Tmp); v.u16LastCs = static_cast<u16>(u64Tmp);
-        __vmx_vmread(VMCS_GUEST_SS_SEL, &u64Tmp); v.u16LastSs = static_cast<u16>(u64Tmp);
-        __vmx_vmread(VMCS_GUEST_DS_SEL, &u64Tmp); v.u16LastDs = static_cast<u16>(u64Tmp);
-        __vmx_vmread(VMCS_GUEST_ES_SEL, &u64Tmp); v.u16LastEs = static_cast<u16>(u64Tmp);
-        __vmx_vmread(VMCS_GUEST_FS_SEL, &u64Tmp); v.u16LastFs = static_cast<u16>(u64Tmp);
-        __vmx_vmread(VMCS_GUEST_GS_SEL, &u64Tmp); v.u16LastGs = static_cast<u16>(u64Tmp);
+        __vmx_vmread(VMCS_GUEST_CS_SELECTOR, &u64Tmp); v.u16LastCs = static_cast<u16>(u64Tmp);
+        __vmx_vmread(VMCS_GUEST_SS_SELECTOR, &u64Tmp); v.u16LastSs = static_cast<u16>(u64Tmp);
+        __vmx_vmread(VMCS_GUEST_DS_SELECTOR, &u64Tmp); v.u16LastDs = static_cast<u16>(u64Tmp);
+        __vmx_vmread(VMCS_GUEST_ES_SELECTOR, &u64Tmp); v.u16LastEs = static_cast<u16>(u64Tmp);
+        __vmx_vmread(VMCS_GUEST_FS_SELECTOR, &u64Tmp); v.u16LastFs = static_cast<u16>(u64Tmp);
+        __vmx_vmread(VMCS_GUEST_GS_SELECTOR, &u64Tmp); v.u16LastGs = static_cast<u16>(u64Tmp);
         __vmx_vmread(VMCS_GUEST_CR3, &v.u64LastCr3);
         __vmx_vmread(VMCS_GUEST_DR7, &v.u64LastDr7);
         v.u64LastDr0 = __readdr(0); v.u64LastDr1 = __readdr(1);
         v.u64LastDr2 = __readdr(2); v.u64LastDr3 = __readdr(3);
         v.u64LastDr6 = __readdr(6);
-        __vmx_vmread(VMCS_GUEST_IA32_DEBUGCTL, &v.u64LastDebugCtl);
+        __vmx_vmread(VMCS_GUEST_IA32_DEBUGCTL_FULL, &v.u64LastDebugCtl);
         __vmx_vmread(VMCS_GUEST_GS_BASE, &v.u64LastGsBase);
         __vmx_vmread(VMCS_GUEST_FS_BASE, &v.u64LastFsBase);
     }
@@ -1219,76 +1201,46 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
 
     // Debugger halt-check: if Break_All() was issued, spin here until
     // Continue_All() releases us. While spinning, execute any dispatched
-    // tasks (MSR bitmap changes, exception bitmap updates, single-step
-    // arming).
-    //
-    // Pulled into a lambda so the #DB single-step completion handler
-    // further down (inside the per-reason switch) can re-enter the same
-    // spin after re-arming u32Halted, instead of returning through
-    // Handle_Vmx_Exit and letting the guest run past the stepped
-    // instruction before the next natural VM-exit notices the flag.
-    debug::LpDebugState* pDbg = pState->pVcpu
-        ? debug::Debug_Ctrl().Get_State(pState->pVcpu->u32Index)
-        : nullptr;
-
-    auto Spin_While_Halted = [&]() {
-        while (pDbg->u32Halted) {
-            auto* pTask = debug::Debug_Ctrl().Check_Task(pState->pVcpu->u32Index);
-            if (pTask) {
-                switch (pTask->eTask) {
-                case debug::HaltedTask::SET_EXCEPTION_BITMAP:
-                    pState->pBackend->Set_Exception_Bitmap(static_cast<u32>(pTask->u64Param));
-                    break;
-                case debug::HaltedTask::INVALIDATE_EPT:
-                    // this previously called INVVPID,
-                    // which invalidates VPID-tagged linear/combined
-                    // mappings and does nothing to EPT-derived GPA->HPA
-                    // translations. INVEPT is the correct instruction;
-                    // ISlat::Invalidate() issues it via Asm_Invept.
-                    if (pState->pVcpu->pSlat)
-                        pState->pVcpu->pSlat->Invalidate();
-                    break;
-                case debug::HaltedTask::SINGLE_STEP: {
-                    // Arm RFLAGS.TF and release this LP for exactly one
-                    // guest instruction; the #DB handler below catches
-                    // the resulting trap and re-halts. Force VECTOR_DB
-                    // into the exception bitmap for the duration if it
-                    // wasn't already there - without it the TF trap
-                    // never reaches us as a VM-exit at all.
-                    u64 u64Rflags = 0;
-                    __vmx_vmread(VMCS_GUEST_RFLAGS, &u64Rflags);
-                    __vmx_vmwrite(VMCS_GUEST_RFLAGS, u64Rflags | (1ull << 8));
-                    const u32 u32Bitmap = pState->pBackend->Get_Exception_Bitmap();
-                    pState->pVcpu->bSingleStepDbWasEnabled =
-                        (u32Bitmap & (1u << event::VECTOR_DB)) != 0;
-                    if (!pState->pVcpu->bSingleStepDbWasEnabled)
-                        pState->pBackend->Set_Exception_Bitmap(u32Bitmap | (1u << event::VECTOR_DB));
-                    pState->pVcpu->bSingleStepPending = true;
+    // tasks (MSR bitmap changes, exception bitmap updates, etc.).
+    if (pState->pVcpu) {
+        auto* pDbg = debug::Debug_Ctrl().Get_State(pState->pVcpu->u32Index);
+        if (pDbg && pDbg->u32Halted) {
+            while (pDbg->u32Halted) {
+                auto* pTask = debug::Debug_Ctrl().Check_Task(pState->pVcpu->u32Index);
+                if (pTask) {
+                    switch (pTask->eTask) {
+                    case debug::HaltedTask::SET_EXCEPTION_BITMAP:
+                        pState->pBackend->Set_Exception_Bitmap(static_cast<u32>(pTask->u64Param));
+                        break;
+                    case debug::HaltedTask::INVALIDATE_EPT:
+                        // this previously called INVVPID,
+                        // which invalidates VPID-tagged linear/combined
+                        // mappings and does nothing to EPT-derived GPA->HPA
+                        // translations. INVEPT is the correct instruction;
+                        // ISlat::Invalidate() issues it via Asm_Invept.
+                        if (pState->pVcpu->pSlat)
+                            pState->pVcpu->pSlat->Invalidate();
+                        break;
+                    default:
+                        break;
+                    }
+                    debug::Debug_Ctrl().Complete_Task(pState->pVcpu->u32Index);
+                }
+                // if the control processor never
+                // calls IOCTL_DEBUG_CONTINUE (crashed, forgot, or itself
+                // got stuck), this LP self-resumes after HALT_TIMEOUT_100NS
+                // instead of spinning forever. Does not touch m_u32Broken -
+                // other LPs and the "is broken" status are unaffected.
+                if (KeQueryInterruptTime() - pDbg->u64HaltStartTick > debug::HALT_TIMEOUT_100NS) {
+                    ANIMUS_WARN("[LP %u] debugger halt timed out; self-resuming",
+                                pState->pVcpu->u32Index);
                     debug::Debug_Ctrl().Continue_One(pState->pVcpu->u32Index);
                     break;
                 }
-                default:
-                    break;
-                }
-                debug::Debug_Ctrl().Complete_Task(pState->pVcpu->u32Index);
+                _mm_pause();
             }
-            // if the control processor never
-            // calls IOCTL_DEBUG_CONTINUE (crashed, forgot, or itself
-            // got stuck), this LP self-resumes after HALT_TIMEOUT_100NS
-            // instead of spinning forever. Does not touch m_u32Broken -
-            // other LPs and the "is broken" status are unaffected.
-            if (KeQueryInterruptTime() - pDbg->u64HaltStartTick > debug::HALT_TIMEOUT_100NS) {
-                ANIMUS_WARN("[LP %u] debugger halt timed out; self-resuming",
-                            pState->pVcpu->u32Index);
-                debug::Debug_Ctrl().Continue_One(pState->pVcpu->u32Index);
-                break;
-            }
-            _mm_pause();
         }
-    };
-
-    if (pDbg && pDbg->u32Halted)
-        Spin_While_Halted();
+    }
 
     const bool bResume = [&]() -> bool {
     switch (u32Reason) {
@@ -1314,8 +1266,8 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
         // identity through the backend override list (PID-scoped via the
         // process finder) - the machine-identity trick the caller opted into.
         u64 u64ArmPid = 0;
-        if (evade::Evade().Should_Arm(u32Leaf, u64Cr3ForTrack, &u64ArmPid)) {
-            const animus::evade::EvadeConfig& rEvadeCfg = evade::Evade().Get_Config();
+        if (evade::Get_Evade().Should_Arm(u32Leaf, u64Cr3ForTrack, &u64ArmPid)) {
+            const animus::evade::EvadeConfig& rEvadeCfg = evade::Get_Evade().Get_Config();
             IVirtualization::CpuidOverride oOv = {};
             oOv.u32Leaf       = rEvadeCfg.u32FakeLeaf;
             oOv.u32Subleaf   = rEvadeCfg.u32FakeSubleaf;
@@ -1326,7 +1278,7 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
             oOv.u32Mask       = rEvadeCfg.u32FakeMask;
             oOv.u64TargetPid = u64ArmPid;
             pState->pBackend->Add_Cpuid_Override(oOv);
-            evade::Evade().Record_Arm();
+            evade::Get_Evade().Record_Arm();
         }
 
         // Optional SMBIOS/WMI identity layer: one-shot caller-configured
@@ -1335,8 +1287,8 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
         // one-shot state, so a persistent failure cannot rescan the BIOS
         // window on every later exit.
         u64 u64SmbiosPid = 0;
-        if (spoof::SmbiosWmi().Should_Arm(u32Leaf, u64Cr3ForTrack, &u64SmbiosPid))
-            (void)spoof::SmbiosWmi().Arm_Hardware_Identity(u64Cr3ForTrack, u64SmbiosPid);
+        if (spoof::Get_SmbiosWmi().Should_Arm(u32Leaf, u64Cr3ForTrack, &u64SmbiosPid))
+            (void)spoof::Get_SmbiosWmi().Arm_Hardware_Identity(u64Cr3ForTrack, u64SmbiosPid);
 
         filter::CpuidResult oCr = {
             static_cast<u32>(regs[0]), static_cast<u32>(regs[1]),
@@ -1690,8 +1642,8 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
                         // magic in the guest's first syscall argument marks a
                         // bypass-eligible event for an in-scope process.
                         u64 u64ArmPid = 0;
-                        if (evade::Evade().Should_Hijack(u64MagicEvade, u64Cr3, &u64ArmPid)) {
-                            evade::Evade().Record_Hijack();
+                        if (evade::Get_Evade().Should_Hijack(u64MagicEvade, u64Cr3, &u64ArmPid)) {
+                            evade::Get_Evade().Record_Hijack();
                         }
 
                         // After-scrub: a scrubbed syscall is now owed an output
@@ -1706,7 +1658,6 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
                             oPending.u64SyscallNum = u64SyscallNum;
                             oPending.u64OutPtr   = pState->aGuestGprs[2];  // RDX = caller output buffer
                             oPending.u64OutLen   = pState->aGuestGprs[8];  // R8  = caller output length
-                            oPending.u64Arg0     = pState->aGuestGprs[10]; // R10 = syscall's own arg0
                             oPending.u64Cr3      = u64Cr3;
                             oPending.u64Pid      = u64Pid;
                             oPending.u64Tid      = u64Tid;
@@ -1742,37 +1693,6 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
             }
 
             if (u32Vector == event::VECTOR_DB && pState->pVcpu) {
-                // IOCTL_SINGLE_STEP / GDB 's': this is our own TF trap, not
-                // the guest's. Clear TF, restore the exception bitmap if we
-                // forced VECTOR_DB on for the step, re-halt immediately (via
-                // Spin_While_Halted, not just setting u32Halted - the flag
-                // alone wouldn't take effect until the next unrelated
-                // VM-exit, letting the guest run past the stepped
-                // instruction), and report the stop before resuming.
-                if (pState->pVcpu->bSingleStepPending) {
-                    pState->pVcpu->bSingleStepPending = false;
-                    u64 u64Rflags = 0;
-                    __vmx_vmread(VMCS_GUEST_RFLAGS, &u64Rflags);
-                    __vmx_vmwrite(VMCS_GUEST_RFLAGS, u64Rflags & ~(1ull << 8));
-                    if (!pState->pVcpu->bSingleStepDbWasEnabled) {
-                        const u32 u32Bitmap = pState->pBackend->Get_Exception_Bitmap();
-                        pState->pBackend->Set_Exception_Bitmap(u32Bitmap & ~(1u << event::VECTOR_DB));
-                    }
-                    u64 u64RipNow = 0, u64Cr3Now = 0;
-                    __vmx_vmread(VMCS_GUEST_RIP, &u64RipNow);
-                    __vmx_vmread(VMCS_GUEST_CR3, &u64Cr3Now);
-                    if (pDbg) {
-                        pDbg->u64HaltStartTick = KeQueryInterruptTime();
-                        InterlockedExchange(reinterpret_cast<volatile long*>(
-                            const_cast<volatile u32*>(&pDbg->u32Halted)), 1);
-                        debug::Debug_Ctrl().Report_Stop(pState->pVcpu->u32Index,
-                                                         debug::StopReason::SINGLE_STEP,
-                                                         u64RipNow, u64Cr3Now);
-                        Spin_While_Halted();
-                    }
-                    return true;
-                }
-
                 // Debuggee transparency: the EFER.SCE hook emulated the SYSCALL
                 // and forced RFLAGS.TF on the emulated SYSRET, so a #DB here is the
                 // first-user-instruction single step of the after-scrub return
@@ -1895,11 +1815,6 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
             oVi.bRead    = !!(u64Qual & 1);
             oVi.bWrite   = !!(u64Qual & 2);
             oVi.bExecute = !!(u64Qual & 4);
-            // CS.RPL == CPL on x86-64, always - architectural guarantee,
-            // not a heuristic. Only HookKind::MBEC_* consults this.
-            u64 u64Cs = 0;
-            __vmx_vmread(VMCS_GUEST_CS_SEL, &u64Cs);
-            oVi.bUserMode = (u64Cs & 0x3) == 3;
 
             if (pState->pHookManager->Handle_Violation(oVi, *pState->pVcpu)) {
                 // ACTION_DENY: hook.cpp has no VMCS to inject into, so it
@@ -2119,7 +2034,7 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
             u64 u64Dr6 = __readdr(6);
             u64Dr6 |= (1ull << 13);  // DR6.BD
             __writedr(6, u64Dr6);
-            event::Vmx_Inject(EXCEPTION_VECTOR_DEBUG, 0, 0, false);
+            event::Vmx_Inject_Db();
             return true;
         }
 

@@ -1,25 +1,33 @@
 <!-- drop a banner image at assets/banner.png and it shows up here -->
-
 ![Hyper Animus](assets/banner.png)
 
 # Hyper Animus
 
-A hypervisor and kernel debugger made for x64 bit Windows that runs on both Intel(VT-x) and AMD-V from a single `.sys`. 
-It virtualizes the OS that is already running and gives you a view of it from underneath:-
-breakpoints, page hooks, syscall and exit tracing, guest memory reads, while keeping the code you are poking at from noticing it's being watched.
+Hypervisor + kernel debugger for 64-bit Windows. One `.sys`, runs on Intel
+VT-x and AMD-V both. It virtualizes whatever Windows is already running and
+lets you look at it from below: breakpoints, page hooks, syscall and exit
+tracing, reading guest memory. And the thing you're poking at mostly doesn't
+notice it's being watched, which is the whole point.
 
-MIT licensed. This is a research and debugging tool. Load it on a test box, not the machine you care about lol.
+MIT. It's a research/debugging toy. Put it on a test box. Not your daily
+driver, please.
 
-## What you get as of now
+## What you get
 
-- Singular binary, both CPU vendors. It auto detects the CPU at load and picks the backend accordingly and it degrades gracefully on older parts (no EPT/NPT, no VPID, no NRIPS).
-- A real debugger: DR0-3 breakpoints that can carry a condition
-  (`"rax == 0x1234 && rcx > 10"`), freeze/resume every core a reconstructed
-  `KTRAP_FRAME` for WinDbg and a stack walk, exit counters and an exit trace ring.
-- Memory tools: read or/and write guest virtual memory through any CR3, EPT/NPT page permissions and shadow hooks, W^X ranges, and PML dirty logging on Intel.
-- Intercepts for instructions, exceptions, MSRs, I/O ports, CPUID, CR writes,and also a syscall hook that leaves no EFER footprint the guest can see.
-- Transparency knobs: CPUID/CR/DR shadowing, TSC offset and scale, timingjitter, all scopeable per each process.
-- Drive it from the CLI or you can link the DLL and call plain the C (has 55 exports).
+- One binary covers both vendors. Detects the CPU when it loads, picks a
+  backend. Old parts without EPT/NPT or VPID or NRIPS still work, you just
+  lose the fast paths.
+- An actual debugger. DR0-3 hardware breakpoints, and they can carry a
+  condition like `"rax == 0x1234 && rcx > 10"`. Freeze and resume every core.
+  A rebuilt `KTRAP_FRAME` WinDbg will eat. Stack walk, exit counters, an
+  exit-trace ring.
+- Memory: read/write guest VA through any CR3, EPT/NPT perms + shadow hooks,
+  W^X ranges. PML dirty logging too but that's Intel only.
+- Intercepts for instructions, exceptions, MSRs, IO ports, CPUID, CR writes.
+  Plus a syscall hook that doesn't leave an EFER footprint the guest can spot.
+- Transparency knobs, all per-process: CPUID/CR/DR shadowing, TSC offset and
+  scale, timing jitter.
+- Run it from the CLI or link the DLL and call plain C. 55 exports.
 
 ## Quick start
 
@@ -28,41 +36,53 @@ scripts\build.bat Debug              :: VS 2022 + WDK, from an x64 Native Tools 
 bcdedit /set testsigning on          :: on the TEST machine, then reboot
 scripts\load.bat
 AnimusCli status
-AnimusCli start
+AnimusCli leap
 AnimusCli hwbp set 0 exec 1 0xfffff80012345678 all "rcx == 0x10"
 AnimusCli syscall on
 AnimusCli syscall log 50
 AnimusCli stop
 ```
 
-Don't forget to urn off Memory Integrity / VBS / Hyper-V on the test machine first or the VM or `start` won't come up. Something else already owns Ring -1. Full walkthrough is in [docs/getting-started.md](docs/getting-started.md).
+One gotcha: kill Memory Integrity / VBS / Hyper-V on the test machine before
+`leap`, otherwise it won't come up. Something else already owns Ring -1 at
+that point and there's only room for one. Long version lives in
+[docs/getting-started.md](docs/getting-started.md).
 
 ## Docs
 
-Everything lives in [`docs/`](docs/):
+All in [`docs/`](docs/):
 
 | | |
 |---|---|
 | [getting-started](docs/getting-started.md) | build, sign, load, first session |
 | [cli-reference](docs/cli-reference.md) / [c-api](docs/c-api.md) | every command and export |
 | [features](docs/features.md) / [compatibility](docs/compatibility.md) | what it does, on what hardware |
-| [architecture](docs/architecture.md) | how it's put together and the rules that keep it correct |
+| [architecture](docs/architecture.md) | how it's wired, and the rules that keep it correct |
 | [troubleshooting](docs/troubleshooting.md) / [known-limitations](docs/known-limitations.md) | when it misbehaves |
 | [roadmap](docs/roadmap.md) / [credits](docs/credits.md) | where it's going, who it learned from |
 
-Feature wisee notes (shapeshift, evade, IDT guard, conditional breakpoints, exit trace, serial, script engine, decoder, after scrub, and SMBIOS) are all in the same folder and example programs are under [`examples/`](examples/).
+The per-feature notes (shapeshift, evade, IDT guard, conditional breakpoints,
+exit trace, serial, the script engine, the decoder, after-scrub, SMBIOS) sit
+in the same folder. Runnable examples under [`examples/`](examples/).
 
 ## Status
 
-The feature set is complete for its current scope(which mainly is to get the system running on both CPU vendors automatically detecting the vendor, and failing to start if hypervisor state in that machine is allready occupied by something like Hyper-V )and the source has gone been over several times, but it hasn't had a full Windows build + on-hardware run since yet the last round of fixes. Treat it as pre release and read
-[known-limitations](docs/known-limitations.md) before you lean on it. In clear words- "**WARNING- IT IS NOT TESTED YET!!!**"
+Pre-release. The feature set is done for what it's trying to be, and I've read
+over the source a bunch of times, but it hasn't had a clean Windows build plus
+a real on-hardware run since the last batch of fixes landed. So: read
+[known-limitations](docs/known-limitations.md) first, don't lean on it yet.
 
 ## Scope
 
-Hiding the hypervisor from the guest you are debugging is in scope and also that is the whole point of a debugger like this. Hiding it from the machine's owner or its security software, bypasses aimed at a specific product, or anything meant to run on someone else's box without their knowledge is not. See [SECURITY.md](SECURITY.md).
+Hiding the hypervisor from the guest you're debugging - yes, that's the job.
+Hiding it from the person who owns the machine, or from their AV, or building
+a bypass against some specific product, or anything meant to sit on someone
+else's computer without them knowing - no. Not what this is for. See
+[SECURITY.md](SECURITY.md).
 
 ## Contributing
 
-[CONTRIBUTING.md](CONTRIBUTING.md) has the build setup, the naming rules (**they are not optional**) and the checklist for a change. 
-Be civil - [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). 
-If you use this in academic work,there's a [CITATION.cff](CITATION.cff).
+[CONTRIBUTING.md](CONTRIBUTING.md) has the build setup, the naming rules (not
+optional, sorry) and the per-change checklist. Don't be a jerk:
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Using it in academic work? there's a
+[CITATION.cff](CITATION.cff).

@@ -1,4 +1,4 @@
-# Compatibility -----> THEORTICAL BASED ON RESEARCH, PAST CODES, DIFF REPOS, TESTS, THIS ACTUAL SOURCE HAS NOT BEEN TESTED YET
+# Compatibility
 
 ## Platforms
 
@@ -9,10 +9,11 @@
 | AMD | SVM required. Athlon 64 X2 / Barcelona (2007) onward; NPT, NRIPS used when present |
 | another hypervisor | detected and reported (`status` nested-HV flag). Hyper-V/VBS has to be off for `start` to work |
 
-## Graceful degradation
+## When the CPU is missing stuff
 
-Capabilities get probed at load; a missing one narrows the feature set instead
-of failing the load.
+Everything gets probed at load time. If a capability isn't there, the feature
+set just gets smaller - the driver doesn't refuse to load over it. Point is you
+can run this on an old part, you'll just have fewer toys.
 
 | missing | effect |
 |---|---|

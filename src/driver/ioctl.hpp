@@ -16,12 +16,18 @@
 #else
 #  include <windows.h>
 #  include <winioctl.h>
-// Pull in the same fixed-width types the kernel side uses.
+#endif
+// Fixed-width aliases used by every payload struct below. Defined for both
+// builds so this contract header is self-contained: the kernel's own headers
+// don't provide these short names, and animus::types (shared/types.hpp) pulls
+// in <ntddk.h> so it can't be included from user mode. Both environments agree
+// on these widths, so a single plain-C set of typedefs keeps the two sides in
+// lockstep.
 typedef unsigned char      u8;
 typedef unsigned short     u16;
 typedef unsigned int       u32;
 typedef unsigned long long u64;
-#endif
+typedef signed long long   i64;
 
 // ---- Device names -----------------------------------------------------------
 // These are the NT device object name and Win32 accessible path.
@@ -707,44 +713,18 @@ struct AnimusProcessListOut {
     AnimusProcessEntryOut aEntries[ANIMUS_PROCESS_LIST_MAX];
 };
 
-// ---- Process create/exit/image-load events (TUI auto-escalate) ---------------
-#define ANIMUS_IOCTL_PROCESS_EVENTS_DRAIN ANIMUS_IOCTL(0x8EF)
-#define ANIMUS_PROC_EVENT_CREATE          1
-#define ANIMUS_PROC_EVENT_EXIT            2
-#define ANIMUS_PROC_EVENT_IMAGE_LOAD      3
-#define ANIMUS_PROCESS_EVENT_MAX          64
-
-struct AnimusProcessEventOut {
-    u64 u64Pid;
-    u64 u64ParentPid;   // CREATE only; 0 otherwise
-    u32 u32Type;        // ANIMUS_PROC_EVENT_*
-    u32 bIsAnimusDll;   // IMAGE_LOAD only; 0 otherwise
-};
-
-struct AnimusProcessEventDrainOut {
-    u32 u32Count;
-    u32 _pad;
-    AnimusProcessEventOut aEntries[ANIMUS_PROCESS_EVENT_MAX];
-};
-
 // ---- Driver self-test ------------------------------------------------------------
 #define ANIMUS_IOCTL_SELFTEST   ANIMUS_IOCTL(0x8E8)
 #define ANIMUS_SELFTEST_DECODER    0x00000001
 #define ANIMUS_SELFTEST_EXPR       0x00000002
 #define ANIMUS_SELFTEST_SHAPESHIFT 0x00000004
-// Real hardware checks (CPU probe, enable/disable cycle, EPT/NPT build,
-// live shadow-hook/hypercall - see core/selftest/hw_validate.*). Has real,
-// brief hardware side effects, so NOT folded into ANIMUS_SELFTEST_ALL.
-#define ANIMUS_SELFTEST_HARDWARE  0x00000008
 #define ANIMUS_SELFTEST_ALL        (ANIMUS_SELFTEST_DECODER | ANIMUS_SELFTEST_EXPR | \
                                     ANIMUS_SELFTEST_SHAPESHIFT)
 #define ANIMUS_SELFTEST_STR     64
 
 // ANIMUS_IOCTL_SELFTEST - run the driver-side checks on this LP and report.
-// u32Mask = 0 runs ANIMUS_SELFTEST_ALL (excludes HARDWARE - pass it
-// explicitly); aFirstFailure carries the first failing check's name (empty
-// when all pass). u32Skipped counts precondition-not-met checks - neither
-// pass nor fail, never populate aFirstFailure.
+// u32Mask = 0 runs every test; aFirstFailure carries the first failing
+// check's name (empty when all pass).
 struct AnimusSelfTestIn {
     u32 u32Mask;
     u32 _pad;
@@ -754,9 +734,6 @@ struct AnimusSelfTestOut {
     u32  u32Passed;
     u32  u32Failed;
     char aFirstFailure[ANIMUS_SELFTEST_STR];
-    // Appended, not inserted - keeps the layout additive for old callers.
-    u32  u32Skipped;
-    u32  _pad;
 };
 
 // ---- Optional exit-trace ring ------------------------------------------------------
@@ -841,114 +818,4 @@ struct AnimusShapeshiftSetIn {
     u64 u64TscScaleMul;   // Q48 ratio; 1ull << 48 == 1.0x
     u64 au64Cr[4];
     u64 au64Dr[6];
-};
-
-// ---- Single-step / GDB stub stop-event wait ------------------------------------
-// Single-step only runs a halted LP - IOCTL_DEBUG_BREAK (or a prior step/stop)
-// must have put it there first.
-#define ANIMUS_IOCTL_SINGLE_STEP ANIMUS_IOCTL(0x8ED)
-
-struct AnimusSingleStepIn {
-    u32 u32VcpuIndex;
-    u32 _pad;
-};
-
-// ANIMUS_IOCTL_WAIT_EVENT blocks the calling thread (PASSIVE_LEVEL, the IOCTL
-// dispatch thread itself) until Break_All() or a single-step's #DB reports a
-// stop, or u32TimeoutMs elapses (0 = wait forever). u64Rip/u64Cr3 are only
-// meaningful for STOP_REASON_SINGLE_STEP - a manual break doesn't know which
-// LP will actually land where; follow up with GET_TRAP_FRAME.
-#define ANIMUS_IOCTL_WAIT_EVENT ANIMUS_IOCTL(0x8EE)
-
-#define ANIMUS_STOP_REASON_NONE        0
-#define ANIMUS_STOP_REASON_MANUAL      1
-#define ANIMUS_STOP_REASON_SINGLE_STEP 2
-
-struct AnimusWaitEventIn {
-    u32 u32TimeoutMs;
-    u32 _pad;
-};
-
-struct AnimusWaitEventOut {
-    u32 u32TimedOut;
-    u32 u32CoreId;
-    u32 u32Reason;      // ANIMUS_STOP_REASON_*
-    u32 _pad;
-    u64 u64Rip;
-    u64 u64Cr3;
-};
-
-// ---- Extended page hook (kind-aware: shadow content or CPL-gated exec) --------
-// ANIMUS_IOCTL_HOOK_ADD only ever called Set_Page_Permissions - a single
-// page's R/W/X bits, no content to swap. This is the richer install path
-// for hook::HookManager::Add_Shadow_Hook/Add_Mode_Exec_Hook (see
-// core/hook/hook.hpp's HookKind for what each kind actually does).
-#define ANIMUS_IOCTL_HOOK_ADD_EX ANIMUS_IOCTL(0x8F0)
-
-#define ANIMUS_HOOK_KIND_EXEC             0
-#define ANIMUS_HOOK_KIND_WRITE_SHADOW     1
-#define ANIMUS_HOOK_KIND_READ_SHADOW      2
-#define ANIMUS_HOOK_KIND_MBEC_KERNEL_EXEC 3
-#define ANIMUS_HOOK_KIND_MBEC_USER_EXEC   4
-
-#define ANIMUS_HOOK_CONTENT_SIZE 4096
-
-// aContent is the decoy/patch page content for EXEC/WRITE_SHADOW/
-// READ_SHADOW - ignored for the two MBEC_* kinds, which gate execute by
-// CPL on the one real page instead of swapping content (see HookKind).
-struct AnimusHookAddExIn {
-    u64 u64GpaTarget;
-    u32 u32Kind;          // ANIMUS_HOOK_KIND_*
-    u32 _pad;
-    u8  aContent[ANIMUS_HOOK_CONTENT_SIZE];
-};
-
-// ---- Per-core debug status / continue (GDB multi-thread support) -------------
-// ANIMUS_IOCTL_DEBUG_STATUS only ever reported whether the system as a
-// whole is broken, not which individual LPs are halted right now - no way
-// to answer GDB's qfThreadInfo/'T' ("is thread N stopped?") honestly.
-// ANIMUS_IOCTL_DEBUG_CONTINUE only ever resumed every halted LP at once -
-// no way to implement GDB's `vCont;c:tid` (resume exactly one thread,
-// leave the rest halted). Both are additive: existing DEBUG_STATUS/
-// DEBUG_CONTINUE callers are unaffected.
-#define ANIMUS_IOCTL_DEBUG_CORE_STATUS   ANIMUS_IOCTL(0x8F1)
-#define ANIMUS_IOCTL_DEBUG_CONTINUE_ONE  ANIMUS_IOCTL(0x8F2)
-
-// Mirrors core/debug/debug_state.hpp's MAX_LP_COUNT - that header is
-// ntddk.h-gated kernel-only, so this is its own copy; kept in lockstep by
-// a static_assert in driver/device.cpp.
-#define ANIMUS_DEBUG_MAX_LP 256
-
-struct AnimusDebugCoreStatusOut {
-    u32 u32LpCount;
-    u32 _pad;
-    u32 au32Halted[ANIMUS_DEBUG_MAX_LP];   // 1 = this LP is currently halted
-};
-
-struct AnimusDebugContinueOneIn {
-    u32 u32VcpuIndex;
-    u32 _pad;
-};
-
-// ---- Bytecode DSL (Track 4C) ------------------------------------------------
-// Install a compiled bytecode program into a trigger slot on the driver
-// side. The program runs inside the exit handler whenever the trigger
-// fires (hook hit, hwbp hit, specific exit reason). The result of RET
-// (nonzero = "pass event to user mode", zero = "swallow silently") is
-// used as a lightweight filter to reduce IOCTL round-trips for high-
-// frequency events the caller only wants a subset of.
-#define ANIMUS_IOCTL_BYTECODE_INSTALL ANIMUS_IOCTL(0x8F3)
-
-#define ANIMUS_BYTECODE_MAX_PROGRAM 4096
-
-#define ANIMUS_BYTECODE_TRIGGER_HOOK    0   // fires on hook-id match
-#define ANIMUS_BYTECODE_TRIGGER_HWBP    1   // fires on hw breakpoint slot match
-#define ANIMUS_BYTECODE_TRIGGER_EXIT    2   // fires on raw exit-reason match
-
-struct AnimusBytecodeInstallIn {
-    u32 u32TriggerKind;        // ANIMUS_BYTECODE_TRIGGER_*
-    u32 u32TriggerParam;       // hook-id / hwbp-slot / exit-reason value
-    u32 u32ProgramSize;        // bytes of aProgram actually used
-    u32 _pad;
-    u8  aProgram[ANIMUS_BYTECODE_MAX_PROGRAM];
 };

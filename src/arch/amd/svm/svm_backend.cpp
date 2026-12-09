@@ -36,6 +36,13 @@
 #include "../../../platform/smp/smp.hpp"
 #include "../../../core/script/expr.hpp"
 
+// MSVC does not support GNU case ranges; expand common SVM exit-code ranges.
+#define SVM_CASE_RANGE_16(base) \
+    case (base) + 0:  case (base) + 1:  case (base) + 2:  case (base) + 3:  \
+    case (base) + 4:  case (base) + 5:  case (base) + 6:  case (base) + 7:  \
+    case (base) + 8:  case (base) + 9:  case (base) + 10: case (base) + 11: \
+    case (base) + 12: case (base) + 13: case (base) + 14: case (base) + 15
+
 namespace animus::amd {
 
 class SvmBackend;
@@ -211,7 +218,7 @@ static bool Is_Emulated_Instruction_Exit(u64 u64Code) {
     case VMEXIT_PAUSE:
         return true;
     default:
-        return (u64Code >= VMEXIT_CR0_READ && u64Code <= VMEXIT_CR0_READ + 15) ||
+        return (u64Code <= VMEXIT_CR0_READ + 15) ||  // CR0_READ base == 0, so lower bound always holds (avoids C4296)
                (u64Code >= VMEXIT_CR0_WRITE && u64Code <= VMEXIT_CR0_WRITE + 15) ||
                (u64Code >= VMEXIT_DR0_READ && u64Code <= VMEXIT_DR0_READ + 15) ||
                (u64Code >= VMEXIT_DR0_WRITE && u64Code <= VMEXIT_DR0_WRITE + 15) ||
@@ -521,7 +528,7 @@ public:
         case VMEXIT_MWAIT:
         case VMEXIT_MWAIT_COND: return ExitReason::MWAIT;
         default:
-            if (c >= VMEXIT_CR0_READ && c <= VMEXIT_CR0_READ + 15)
+            if (c <= VMEXIT_CR0_READ + 15)  // CR0_READ base == 0 (avoids C4296)
                 return ExitReason::CR_ACCESS;
             if (c >= VMEXIT_CR0_WRITE && c <= VMEXIT_CR0_WRITE + 15)
                 return ExitReason::CR_ACCESS;
@@ -688,17 +695,6 @@ public:
         m_oIoDirty.Mark_All_Dirty(smp::Get_Lp_Count());
     }
 
-    // BSOD failsafe, this processor only (see IVirtualization::
-    // Emergency_Devirtualize). Not Disable_On_Cpu: that does a cooperative
-    // Asm_Vmmcall() round-trip and Pool_Alloc/Free, neither safe mid-crash.
-    // AMD has no VMXOFF-equivalent - clearing EFER.SVME is the whole exit.
-    void Emergency_Devirtualize() override {
-        u64 u64Efer = cpu::Read_Msr(x86::IA32_EFER);
-        if (!(u64Efer & EFER_SVME))
-            return;
-        cpu::Write_Msr(x86::IA32_EFER, u64Efer & ~x86::EFER_SVME);
-    }
-
 private:
     // Upserts (adds, or updates in place if the key is already present)
     // one entry in a persistent change table. Caller must hold the
@@ -805,73 +801,43 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
 
     // Debugger halt-check: spin while Break_All() is active, executing
     // dispatched tasks. Mirror of the VMX halt-check pattern.
-    //
-    // Pulled into a lambda (see VMX's equivalent block for the full
-    // explanation) so the single-step completion handler below can
-    // re-enter the same spin after re-arming u32Halted, instead of
-    // returning through Handle_Svm_Exit and letting the guest run past
-    // the stepped instruction before the next natural VM-exit notices
-    // the flag.
-    debug::LpDebugState* pDbg = pState->pVcpu
-        ? debug::Debug_Ctrl().Get_State(pState->pVcpu->u32Index)
-        : nullptr;
-
-    auto Spin_While_Halted = [&]() {
-        while (pDbg->u32Halted) {
-            auto* pTask = debug::Debug_Ctrl().Check_Task(pState->pVcpu->u32Index);
-            if (pTask) {
-                switch (pTask->eTask) {
-                case debug::HaltedTask::SET_EXCEPTION_BITMAP:
-                    pState->pBackend->Set_Exception_Bitmap(static_cast<u32>(pTask->u64Param));
-                    break;
-                case debug::HaltedTask::INVALIDATE_EPT:
-                    // clearing the NP clean bit alone
-                    // does not flush cached NPT translations - it only
-                    // tells the CPU the control area changed. The actual
-                    // AMD mechanism is TLB_CONTROL: 1 = flush this ASID's
-                    // TLB (including NPT-walk caches) on the next VMRUN.
-                    rVmcb.oControl.u32TlbControl = 1;
-                    rVmcb.oControl.u64VmcbCleanBits &= ~(1ull << 4);
-                    break;
-                case debug::HaltedTask::SINGLE_STEP: {
-                    // Arm TF and release this LP for exactly one guest
-                    // instruction; the #DB case above catches the trap and
-                    // re-halts. Force the DB intercept on for the duration
-                    // if it wasn't already there - through Set_Exception_
-                    // Bitmap, not a direct VMCB poke, so the dirty-flag
-                    // commit further down this function (gated on
-                    // m_oExBmpDirty) applies it before VMRUN instead of a
-                    // stale m_u32ExceptionBitmap overwriting it.
-                    rVmcb.oSave.u64Rflags |= (1ull << 8);
-                    const u32 u32Bitmap = pState->pBackend->Get_Exception_Bitmap();
-                    pState->pVcpu->bSingleStepDbWasEnabled =
-                        (u32Bitmap & (1u << 1)) != 0;
-                    if (!pState->pVcpu->bSingleStepDbWasEnabled)
-                        pState->pBackend->Set_Exception_Bitmap(u32Bitmap | (1u << 1));
-                    pState->pVcpu->bSingleStepPending = true;
+    if (pState->pVcpu) {
+        auto* pDbg = debug::Debug_Ctrl().Get_State(pState->pVcpu->u32Index);
+        if (pDbg && pDbg->u32Halted) {
+            while (pDbg->u32Halted) {
+                auto* pTask = debug::Debug_Ctrl().Check_Task(pState->pVcpu->u32Index);
+                if (pTask) {
+                    switch (pTask->eTask) {
+                    case debug::HaltedTask::SET_EXCEPTION_BITMAP:
+                        pState->pBackend->Set_Exception_Bitmap(static_cast<u32>(pTask->u64Param));
+                        break;
+                    case debug::HaltedTask::INVALIDATE_EPT:
+                        // clearing the NP clean bit alone
+                        // does not flush cached NPT translations - it only
+                        // tells the CPU the control area changed. The actual
+                        // AMD mechanism is TLB_CONTROL: 1 = flush this ASID's
+                        // TLB (including NPT-walk caches) on the next VMRUN.
+                        rVmcb.oControl.u32TlbControl = 1;
+                        rVmcb.oControl.u64VmcbCleanBits &= ~(1ull << 4);
+                        break;
+                    default:
+                        break;
+                    }
+                    debug::Debug_Ctrl().Complete_Task(pState->pVcpu->u32Index);
+                }
+                // see VMX's equivalent block for
+                // the full explanation: self-resume if the control
+                // processor never calls IOCTL_DEBUG_CONTINUE.
+                if (KeQueryInterruptTime() - pDbg->u64HaltStartTick > debug::HALT_TIMEOUT_100NS) {
+                    ANIMUS_WARN("[LP %u] debugger halt timed out; self-resuming",
+                                pState->pVcpu->u32Index);
                     debug::Debug_Ctrl().Continue_One(pState->pVcpu->u32Index);
                     break;
                 }
-                default:
-                    break;
-                }
-                debug::Debug_Ctrl().Complete_Task(pState->pVcpu->u32Index);
+                _mm_pause();
             }
-            // see VMX's equivalent block for
-            // the full explanation: self-resume if the control
-            // processor never calls IOCTL_DEBUG_CONTINUE.
-            if (KeQueryInterruptTime() - pDbg->u64HaltStartTick > debug::HALT_TIMEOUT_100NS) {
-                ANIMUS_WARN("[LP %u] debugger halt timed out; self-resuming",
-                            pState->pVcpu->u32Index);
-                debug::Debug_Ctrl().Continue_One(pState->pVcpu->u32Index);
-                break;
-            }
-            _mm_pause();
         }
-    };
-
-    if (pDbg && pDbg->u32Halted)
-        Spin_While_Halted();
+    }
 
     const bool bResume = [&]() -> bool {
     switch (u64Code) {
@@ -893,8 +859,8 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
         // identity through the backend override list (PID-scoped via the
         // process finder) - the machine-identity trick the caller opted into.
         u64 u64ArmPid = 0;
-        if (evade::Evade().Should_Arm(u32Leaf, rVmcb.oSave.u64Cr3, &u64ArmPid)) {
-            const animus::evade::EvadeConfig& rEvadeCfg = evade::Evade().Get_Config();
+        if (evade::Get_Evade().Should_Arm(u32Leaf, rVmcb.oSave.u64Cr3, &u64ArmPid)) {
+            const animus::evade::EvadeConfig& rEvadeCfg = evade::Get_Evade().Get_Config();
             IVirtualization::CpuidOverride oOv = {};
             oOv.u32Leaf       = rEvadeCfg.u32FakeLeaf;
             oOv.u32Subleaf   = rEvadeCfg.u32FakeSubleaf;
@@ -905,13 +871,13 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
             oOv.u32Mask       = rEvadeCfg.u32FakeMask;
             oOv.u64TargetPid = u64ArmPid;
             pState->pBackend->Add_Cpuid_Override(oOv);
-            evade::Evade().Record_Arm();
+            evade::Get_Evade().Record_Arm();
         }
 
         // Optional SMBIOS/WMI identity layer: see VMX's CPUID handler.
         u64 u64SmbiosPid = 0;
-        if (spoof::SmbiosWmi().Should_Arm(u32Leaf, rVmcb.oSave.u64Cr3, &u64SmbiosPid))
-            (void)spoof::SmbiosWmi().Arm_Hardware_Identity(rVmcb.oSave.u64Cr3, u64SmbiosPid);
+        if (spoof::Get_SmbiosWmi().Should_Arm(u32Leaf, rVmcb.oSave.u64Cr3, &u64SmbiosPid))
+            (void)spoof::Get_SmbiosWmi().Arm_Hardware_Identity(rVmcb.oSave.u64Cr3, u64SmbiosPid);
 
         filter::CpuidResult oCr = {
             static_cast<u32>(regs[0]), static_cast<u32>(regs[1]),
@@ -1114,12 +1080,6 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
             oVi.bWrite   = !!(rVmcb.oControl.u64ExitInfo1 & (1ull << 1));
             oVi.bExecute = !!(rVmcb.oControl.u64ExitInfo1 & (1ull << 4));
             oVi.bRead    = !oVi.bWrite && !oVi.bExecute;
-            // CS.RPL == CPL on x86-64, always. AMD has no hardware
-            // mode-based execute split (see ISlat::Has_Mode_Based_Execute),
-            // so HookKind::MBEC_* must decide allow/deny from this in
-            // software on every execute fault rather than trusting the
-            // NPT entry to already reflect the right answer for this CPL.
-            oVi.bUserMode = (rVmcb.oSave.oCs.u16Selector & 0x3) == 3;
 
             if (pState->pHookManager->Handle_Violation(oVi, *pState->pVcpu)) {
                 // ACTION_DENY: hook.cpp has no VMCB to inject into, so it
@@ -1153,30 +1113,6 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
     }
 
     case (VMEXIT_EXCP_BASE + 1): {
-        // IOCTL_SINGLE_STEP / GDB 's': this is our own TF trap, not the
-        // guest's - checked first and returned early, same as VMX's
-        // equivalent block, rather than folded into bOurs below (that path
-        // unconditionally clears the DB intercept, which would be wrong
-        // here if a hw breakpoint also needs it kept armed).
-        if (pState->pVcpu && pState->pVcpu->bSingleStepPending) {
-            pState->pVcpu->bSingleStepPending = false;
-            rVmcb.oSave.u64Rflags &= ~(1ull << 8);
-            if (!pState->pVcpu->bSingleStepDbWasEnabled) {
-                const u32 u32Bitmap = pState->pBackend->Get_Exception_Bitmap();
-                pState->pBackend->Set_Exception_Bitmap(u32Bitmap & ~(1u << 1));
-            }
-            if (pDbg) {
-                pDbg->u64HaltStartTick = KeQueryInterruptTime();
-                InterlockedExchange(reinterpret_cast<volatile long*>(
-                    const_cast<volatile u32*>(&pDbg->u32Halted)), 1);
-                debug::Debug_Ctrl().Report_Stop(pState->pVcpu->u32Index,
-                                                 debug::StopReason::SINGLE_STEP,
-                                                 rVmcb.oSave.u64Rip, rVmcb.oSave.u64Cr3);
-                Spin_While_Halted();
-            }
-            return true;
-        }
-
         bool bOurs = false;
 
         // IDT guard: a write to a protected IDT page granted RWX and forced
@@ -1327,8 +1263,8 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
                 // the guest's first syscall argument marks a bypass-eligible
                 // event for an in-scope process.
                 u64 u64ArmPid = 0;
-                if (evade::Evade().Should_Hijack(u64MagicEvade, rVmcb.oSave.u64Cr3, &u64ArmPid)) {
-                    evade::Evade().Record_Hijack();
+                if (evade::Get_Evade().Should_Hijack(u64MagicEvade, rVmcb.oSave.u64Cr3, &u64ArmPid)) {
+                    evade::Get_Evade().Record_Hijack();
                 }
 
                 // After-scrub: a scrubbed syscall is now owed an output scrub
@@ -1343,7 +1279,6 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
                     oPending.u64SyscallNum = u64SyscallNum;
                     oPending.u64OutPtr   = pState->aGuestGprs[2];  // RDX = caller output buffer
                     oPending.u64OutLen   = pState->aGuestGprs[8];  // R8  = caller output length
-                    oPending.u64Arg0     = pState->aGuestGprs[10]; // R10 = syscall's own arg0
                     oPending.u64Cr3      = rVmcb.oSave.u64Cr3;
                     oPending.u64Pid      = u64Pid;
                     oPending.u64Tid      = u64Tid;
@@ -1380,7 +1315,7 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
         return true;
     }
 
-    case VMEXIT_CR0_READ ... (VMEXIT_CR0_READ + 15): {
+    SVM_CASE_RANGE_16(VMEXIT_CR0_READ): {
         const u32 u32Cr  = static_cast<u32>(u64Code - VMEXIT_CR0_READ);
         u64 u64Val = 0;
         // CR0 reads the software shadow (what the guest last wrote), not
@@ -1397,7 +1332,7 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
         return true;
     }
 
-    case VMEXIT_CR0_WRITE ... (VMEXIT_CR0_WRITE + 15): {
+    SVM_CASE_RANGE_16(VMEXIT_CR0_WRITE): {
         const u32 u32Cr  = static_cast<u32>(u64Code - VMEXIT_CR0_WRITE);
         const u32 u32Gpr = static_cast<u32>(rVmcb.oControl.u64ExitInfo1) & 0xF;
         u64 u64Val = Read_Cr_Dr_Gpr(u32Gpr, pState, rVmcb);
@@ -1422,13 +1357,13 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
         return true;
     }
 
-    case VMEXIT_DR0_READ ... (VMEXIT_DR0_READ + 15): {
+    SVM_CASE_RANGE_16(VMEXIT_DR0_READ): {
         u32 u32Dr  = static_cast<u32>(u64Code - VMEXIT_DR0_READ);
         const u32 u32Gpr = static_cast<u32>(rVmcb.oControl.u64ExitInfo1) & 0xF;
 
         if (u32Dr == 4 || u32Dr == 5) {
             if (rVmcb.oSave.u64Cr4 & (1ull << 3)) {
-                Svm_Inject_Ud(rVmcb.oControl);
+                event::Svm_Inject_Ud(rVmcb.oControl);
                 return true;
             }
             u32Dr = (u32Dr == 4) ? 6u : 7u;
@@ -1441,7 +1376,7 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
             u64 u64Dr6 = __readdr(6);
             u64Dr6 |= (1ull << 13);
             __writedr(6, u64Dr6);
-            Svm_Inject_Db(rVmcb.oControl);
+            event::Svm_Inject_Db(rVmcb.oControl);
             return true;
         }
 
@@ -1453,13 +1388,13 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
         return true;
     }
 
-    case VMEXIT_DR0_WRITE ... (VMEXIT_DR0_WRITE + 15): {
+    SVM_CASE_RANGE_16(VMEXIT_DR0_WRITE): {
         u32 u32Dr  = static_cast<u32>(u64Code - VMEXIT_DR0_WRITE);
         const u32 u32Gpr = static_cast<u32>(rVmcb.oControl.u64ExitInfo1) & 0xF;
 
         if (u32Dr == 4 || u32Dr == 5) {
             if (rVmcb.oSave.u64Cr4 & (1ull << 3)) {
-                Svm_Inject_Ud(rVmcb.oControl);
+                event::Svm_Inject_Ud(rVmcb.oControl);
                 return true;
             }
             u32Dr = (u32Dr == 4) ? 6u : 7u;
@@ -1472,13 +1407,13 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
             u64 u64Dr6 = __readdr(6);
             u64Dr6 |= (1ull << 13);
             __writedr(6, u64Dr6);
-            Svm_Inject_Db(rVmcb.oControl);
+            event::Svm_Inject_Db(rVmcb.oControl);
             return true;
         }
 
         const u64 u64Val = Read_Cr_Dr_Gpr(u32Gpr, pState, rVmcb);
         if ((u32Dr == 6 || u32Dr == 7) && (u64Val >> 32)) {
-            Svm_Inject_Gp(rVmcb.oControl, 0);
+            event::Svm_Inject_Gp(rVmcb.oControl, 0);
             return true;
         }
         if (pState->pShapeshift && pState->pShapeshift->Handle_Dr_Write(u32Dr, u64Val)) {
@@ -1613,8 +1548,12 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
         Advance_Rip(rVmcb.oControl, rVmcb.oSave);
         return true;
 
-    case VMEXIT_GDTR_READ ... VMEXIT_TR_READ:
-    case VMEXIT_GDTR_WRITE ... VMEXIT_TR_WRITE:
+    case VMEXIT_GDTR_READ:
+    case VMEXIT_LDTR_READ:
+    case VMEXIT_TR_READ:
+    case VMEXIT_GDTR_WRITE:
+    case VMEXIT_LDTR_WRITE:
+    case VMEXIT_TR_WRITE:
         Advance_Rip(rVmcb.oControl, rVmcb.oSave);
         return true;
 
@@ -1682,17 +1621,21 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
         case VMEXIT_RDTSC:
         case VMEXIT_RDTSCP:   rStats.Record(ExitReason::RDTSC); break;
         case VMEXIT_XSETBV:   rStats.Record(ExitReason::XSETBV); break;
-        case VMEXIT_CR0_READ ... (VMEXIT_CR0_READ + 15):
-        case VMEXIT_CR0_WRITE ... (VMEXIT_CR0_WRITE + 15):
+        SVM_CASE_RANGE_16(VMEXIT_CR0_READ):
+        SVM_CASE_RANGE_16(VMEXIT_CR0_WRITE):
             rStats.Record(ExitReason::CR_ACCESS); break;
-        case VMEXIT_DR0_READ ... (VMEXIT_DR0_READ + 15):
-        case VMEXIT_DR0_WRITE ... (VMEXIT_DR0_WRITE + 15):
+        SVM_CASE_RANGE_16(VMEXIT_DR0_READ):
+        SVM_CASE_RANGE_16(VMEXIT_DR0_WRITE):
             rStats.Record(ExitReason::DR_ACCESS); break;
         case VMEXIT_MONITOR:  rStats.Record(ExitReason::MONITOR); break;
         case VMEXIT_MWAIT:
         case VMEXIT_MWAIT_COND: rStats.Record(ExitReason::MWAIT); break;
-        case VMEXIT_GDTR_READ ... VMEXIT_TR_READ:
-        case VMEXIT_GDTR_WRITE ... VMEXIT_TR_WRITE:
+        case VMEXIT_GDTR_READ:
+        case VMEXIT_LDTR_READ:
+        case VMEXIT_TR_READ:
+        case VMEXIT_GDTR_WRITE:
+        case VMEXIT_LDTR_WRITE:
+        case VMEXIT_TR_WRITE:
             rStats.Record(ExitReason::DESCRIPTOR_TABLE); break;
         default:              rStats.Record(ExitReason::UNKNOWN); break;
         }
@@ -1701,7 +1644,7 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
     // Debuggee transparency - see Is_Emulated_Instruction_Exit above.
     if (bResume && Is_Emulated_Instruction_Exit(u64Code)) {
         if (rVmcb.oSave.u64Rflags & (1ull << 8))   // TF
-            Svm_Inject_Db(rVmcb.oControl);
+            event::Svm_Inject_Db(rVmcb.oControl);
     }
 
     // Multi-LP note (mirrors VMX): every toggle below carries one dirty bit
@@ -1858,10 +1801,10 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
         switch (u64Code) {
         case VMEXIT_MSR:
             break;  // MSR handler may change EFER in save area
-        case VMEXIT_CR0_WRITE ... (VMEXIT_CR0_WRITE + 15):
+        SVM_CASE_RANGE_16(VMEXIT_CR0_WRITE):
             u64Clean &= ~(1ull << 5);  // CR dirty
             break;
-        case VMEXIT_DR0_WRITE ... (VMEXIT_DR0_WRITE + 15):
+        SVM_CASE_RANGE_16(VMEXIT_DR0_WRITE):
             u64Clean &= ~(1ull << 6);  // DR dirty
             break;
         case VMEXIT_NPF:

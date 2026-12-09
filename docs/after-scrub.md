@@ -1,14 +1,15 @@
 # Syscall after-scrub
 
-The EFER.SCE syscall hook sees a guest syscall go in but never the return 
-the kernel service runs writes its output into the caller's user buffer and
-hands control back with SYSRET, all without another exit. So scrubbing a
-syscall's output has to happen on the return path. This layer does that. Off by
-default caller configured.
+Here's the problem. The EFER.SCE syscall hook sees a guest syscall go in, but it
+never sees the return. The kernel service runs, writes its output into the
+caller's user buffer, and hands control back with SYSRET, all of it without
+another exit. Which means if you want to scrub a syscall's output, you've got to
+do it on the return path. That's what this layer is for. Off by default, you
+configure it.
 
 ## How it works
 
-SYSRET (`48 0F 07`) raises #UD whenever EFER.SCE is 0 so both the syscall
+SYSRET (`48 0F 07`) raises #UD whenever EFER.SCE is 0, so both the syscall
 entry and the kernel's return are already trapped. The trick:
 
 ```
@@ -25,21 +26,22 @@ kernel SYSRET -> #UD
 ```
 
 Because SYSRET returns to ring 3 and the #DB fires on the first user
-instruction the caller never sees the unscrubbed buffer. The single step
-mechanics are the same ones used for other emulated instructions hence so the
-window and  the flags match real hardware. Though Cost is one extra #DB exit per *scrubbed*
-syscall; non scrubbed ones pay only the existing #UD path.
+instruction, the caller never sees the un-scrubbed buffer. The single-step
+mechanics are the same ones used for other emulated instructions, so the
+window and flags match real hardware. Cost is one extra #DB exit per *scrubbed*
+syscall; non-scrubbed ones pay only the existing #UD path.
 
-A thread id check guards against the thread getting swapped out mid window if
-`PsGetCurrentThreadId()` at the #DB differs from the armed value the pending
+A thread-id check guards against the thread getting swapped out mid-window - if
+`PsGetCurrentThreadId()` at the #DB differs from the armed value, the pending
 context is dropped and the #DB falls through to normal handling.
 
 ## Caller-configured, not baked-in lists
 
-The syscall number set, the class mask and the PID scope all come from the
-caller over the IOCTL. And the per c lass handlers map a syscall to a class and
+The syscall-number set, the class mask and the PID scope all come from the
+caller over the IOCTL. The per-class handlers map a syscall to a class and
 apply a specific rewrite (kernel-debugger-info, file attributes, an NTSTATUS,
-and so on).
+and so on). The fork's hardcoded vendor strings and "hide these tools from an
+anti-cheat" lists are not imported.
 
 ## Interface
 
@@ -55,14 +57,15 @@ scrubbed syscall numbers) and `AFTER_SCRUB_STATS`. C exports
 
 ## Safety
 
-- It runs at DISPATCH inside the exit path: no allocation (a per LP fixed scratch
-  buffer) no waits, no synchronous I/O and no Zw* calls.
+- Runs at DISPATCH inside the exit path: no allocation (a per-LP fixed scratch
+  buffer), no waits, no synchronous I/O, no Zw* calls.
 - The user buffer's VA is walked through the guest CR3 and resolved by physical
-  reads. If a page faults on translation it logs once and leaves the buffer alone and resumes. It never corrupts the caller's memory and never crashes the LP.
-- Any failure (translation, size mismatch) is passthrough; the guest gets
-  whatever the kernel produced. That is the only safe by default.
-- x32 bit callers are out of scope (x64 bit `KiSystemCall64` only); they get
+  reads. If a page faults on translation it logs once, leaves the buffer alone,
+  and resumes. It never corrupts the caller's memory and never crashes the LP.
+- Any failure (translation, size mismatch) is passthrough - the guest gets
+  whatever the kernel produced. That's the only safe default.
+- 32-bit callers are out of scope (x64 `KiSystemCall64` only); they get
   passthrough.
 
-The `SYSTEM_MODULE_INFO` class is a placeholder for now; rewriting the module
+The `SYSTEM_MODULE_INFO` class is a placeholder for now - rewriting the module
 list needs a caller-supplied module list the IOCTL doesn't carry yet.

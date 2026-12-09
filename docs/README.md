@@ -1,36 +1,39 @@
 # Hyper Animus docs
 
-Start wherever fits what you're doing.
+Jump in wherever makes sense for what you're doing. You dont have to read these
+in order.
 
 ## Guides
 
-- [getting-started](getting-started.md): build it, sign it, load it, run a
-  first session.
-- [cli-reference](cli-reference.md): every `AnimusCli` command.
-- [c-api](c-api.md): the 55 C exports with a working example.
-- [features](features.md): whats in the box grouped by what you use it for.
-- [compatibility](compatibility.md): CPUs, Windows versions and Intel/AMD parity.
-- [architecture](architecture.md): how it is built and the invariants that
-  keep it from crashing.
-- [troubleshooting](troubleshooting.md): load failures, noops, bugchecks.
-- [known-limitations](known-limitations.md): the sharp edges.
-- [roadmap](roadmap.md): where its headed.
-- [credits](credits.md): the projects it learned from.
+- [getting-started](getting-started.md) - build it, sign it, load it, and get
+  through a first session without bugchecking.
+- [cli-reference](cli-reference.md) - every `AnimusCli` command there is.
+- [c-api](c-api.md) - all 55 C exports plus an example that actually compiles.
+- [features](features.md) - what's in the box, grouped by why you'd reach for it.
+- [compatibility](compatibility.md) - CPUs, Windows builds, Intel vs AMD parity.
+- [architecture](architecture.md) - how the thing's put together, and the
+  invariants that stop it faceplanting.
+- [troubleshooting](troubleshooting.md) - won't load, does nothing, bugchecks.
+- [known-limitations](known-limitations.md) - the sharp edges, read these.
+- [roadmap](roadmap.md) - where it's going.
+- [credits](credits.md) - who we learned it all from.
 
 ## Reference
 
-- [codenames](codenames.md): the internal codename layer :3
-- [dual-vendor](dual-vendor.md): how one binary serves Intel and AMD.
-- [vmx-svm-notes](vmx-svm-notes.md): Intel VMX vs AMD SVM terminology side by side.
+- [coding-style](coding-style.md) - naming rules. Not optional.
+- [codenames](codenames.md) - the internal codename layer + the CLI skin.
+- [dual-vendor](dual-vendor.md) - one binary, both vendors, how.
+- [vmx-svm-notes](vmx-svm-notes.md) - VMX vs SVM terms lined up side by side so
+  you stop mixing them up.
 
 ## Per-feature notes
 
-- [shapeshift](shapeshift.md): CPUID/CR/DR shadowing and TSC spoofing.
+- [shapeshift](shapeshift.md) - CPUID/CR/DR shadowing and the TSC spoofing.
 - [conditional-breakpoints](conditional-breakpoints.md)
-- [exit-trace](exit-trace.md)
+- [exit-trace](exit-trace.md) (the `eaglevision` command)
 - [after-scrub](after-scrub.md)
-- [evade](evade.md)
-- [smbios-wmi](smbios-wmi.md)
+- [evade](evade.md) (the `hidden` command)
+- [smbios-wmi](smbios-wmi.md) (the `bloodline` command)
 - [serial](serial.md)
 - [script-engine](script-engine.md)
 - [instruction-decoder](instruction-decoder.md)

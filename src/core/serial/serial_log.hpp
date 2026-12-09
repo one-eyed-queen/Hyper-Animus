@@ -36,7 +36,7 @@ public:
     // Replace the configuration. Enabling initialises the UART (IER=0,
     // DLAB divisor, 8N1, FIFO, DTR/RTS) and, when requested, registers the
     // codex mirror. Disabling unregisters the mirror first.
-    static Status Set_Config(const SerialConfig& rCfg);
+    Status Set_Config(const SerialConfig& rCfg);
 
     const SerialConfig& Get_Config() const { return m_oConfig; }
 
@@ -51,7 +51,7 @@ public:
 
 private:
     SerialConfig m_oConfig = {};
-    KSPIN_LOCK   m_oLock   = {};
+    mutable KSPIN_LOCK   m_oLock   = {};
     u64          m_u64Writes = 0;
     u64          m_u64Drops  = 0;
 };
