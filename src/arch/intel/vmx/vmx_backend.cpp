@@ -5,6 +5,7 @@
 #include "../ept/ept.hpp"
 #include "../../x86/msr_defs.hpp"
 #include "../../x86/cpuid_defs.hpp"
+#include "../../x86/dr_access.hpp"
 #include "../../../core/vcpu.hpp"
 #include "../../../core/exit/exit_dispatch.hpp"
 #include "../../../platform/cpu/cpuid.hpp"
@@ -15,6 +16,7 @@
 #include "../../../platform/memory/pool.hpp"
 #include "../../../platform/codex/codex.hpp"
 #include "../../../shared/bits.hpp"
+#include "../../../shared/kernel_cpp.hpp"
 #include "../../../core/filter/filter.hpp"
 #include "../../../core/hook/hook.hpp"
 #include "../../../core/spoof/shapeshift.hpp"
@@ -427,8 +429,27 @@ public:
 
     void Disable_On_Cpu(Vcpu& oVcpu) override {
         if (oVcpu.pVendorState) {
-            Asm_Vmcall();
             auto* p = static_cast<VmxState*>(oVcpu.pVendorState);
+            // Only trap into root mode via VMCALL if this LP is *still* a live
+            // guest. A fatal VM-exit (EPT violation/misconfig, triple fault,
+            // unhandled reason, ...) devirtualizes the LP in place - __vmx_off
+            // + clear CR4.VMXE, and sets u64ExitVm=1 - but leaves pVendorState
+            // pointing at the (now stale) VmxState. Issuing VMCALL on such an
+            // LP executes it OUTSIDE VMX non-root operation, which faults #UD
+            // and bugchecks 0x1E (KMODE_EXCEPTION_NOT_HANDLED /
+            // STATUS_ILLEGAL_INSTRUCTION) - exactly the crash seen on LP6 after
+            // an EPT violation. Gate on the LP's real VMX lifecycle, not on the
+            // mere presence of an allocation. CR4.VMXE is unreliable here (the
+            // backend shadows it from the guest), so key off u64ExitVm.
+            if (!p->u64ExitVm) {
+                Asm_Vmcall();   // live guest -> VM exit -> HC teardown -> vmxoff
+            } else if (cpu::Read_Cr4() & CR4_VMXE) {
+                // Flagged for exit yet still in VMX operation (should not happen
+                // on the fatal-exit paths, which already vmxoff): leave root
+                // mode directly instead of faulting on VMCALL.
+                __vmx_off();
+                cpu::Write_Cr4(cpu::Read_Cr4() & ~CR4_VMXE);
+            }
             Free_Vmx_State(p);
             oVcpu.pVendorState = nullptr;
         } else {
@@ -775,6 +796,9 @@ public:
     Status Run(Vcpu&) override { return Status::OK; }
 
     ExitReason Classify_Exit(const Vcpu& oVcpu) override {
+        // Signature is fixed by the backend interface; the VMCS already
+        // holds the exit reason, so the Vcpu argument is unused here.
+        UNREFERENCED_PARAMETER(oVcpu);
         u64 u64Reason = 0;
         __vmx_vmread(VMCS_RO_EXIT_REASON, &u64Reason);
         const u32 r = static_cast<u32>(u64Reason) & VMX_EXIT_REASON_MASK;
@@ -2048,10 +2072,10 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
                 pState->pShapeshift->Handle_Dr_Write(u32Dr, u64Val)) {
                 // Shadow absorbed it.
             } else {
-                __writedr(u32Dr, u64Val);
+                x86::Write_Dr(u32Dr, u64Val);
             }
         } else {
-            u64 u64Val = __readdr(u32Dr);
+            u64 u64Val = x86::Read_Dr(u32Dr);
             if (pState->pShapeshift)
                 pState->pShapeshift->Handle_Dr_Read(u32Dr, u64Val);
             Write_Cr_Dr_Gpr(u32Gpr, pState, u64Val);
@@ -2093,7 +2117,7 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
             u64 u64Rflags = 0;
             __vmx_vmread(VMCS_GUEST_RFLAGS, &u64Rflags);
             const u64 u64Delta = static_cast<u64>(u32Count) * u32Size;
-            ru64Ptr += (u64Rflags & (1ull << 10)) ? -u64Delta : u64Delta;
+            ru64Ptr += (u64Rflags & (1ull << 10)) ? (0ull - u64Delta) : u64Delta;
             if (bRep)
                 pState->aGuestGprs[1] = 0;  // RCX = 0
         } else {
@@ -2580,7 +2604,7 @@ static bool Handle_Vmx_Exit_Body(VmxState* pState) {
         for (u32 s = 0; s < 4; ++s) {
             const auto& bp = aLocalBp[s];
             if (bp.bEnabled) {
-                __writedr(s, bp.u64Address);
+                x86::Write_Dr(s, bp.u64Address);
                 u64Dr7 |= (1ull << (s * 2));
                 const u32 u32CondShift = 16 + s * 4;
                 const u32 u32LenShift  = 18 + s * 4;
@@ -2668,8 +2692,17 @@ extern "C" bool Handle_Vmx_Exit(VmxState* pState) {
 }
 
 IVirtualization* Create_Vmx_Backend() {
-    static VmxBackend s_oBackend;
-    return &s_oBackend;
+    // Function-local static with a non-trivial destructor registers that
+    // destructor through atexit, which kernel mode has no implementation
+    // for (LNK2019 atexit). Construct once into static storage instead -
+    // the singleton lives for the driver's lifetime and is never destroyed.
+    alignas(VmxBackend) static u8 s_aBackend[sizeof(VmxBackend)];
+    static bool s_bBackendConstructed = false;
+    if (!s_bBackendConstructed) {
+        new (s_aBackend) VmxBackend();
+        s_bBackendConstructed = true;
+    }
+    return reinterpret_cast<VmxBackend*>(s_aBackend);
 }
 
 } // namespace animus::intel

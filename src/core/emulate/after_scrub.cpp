@@ -28,6 +28,9 @@ Status AfterScrub::Set_Config(const AfterScrubConfig& rCfg) {
 }
 
 bool AfterScrub::Should_Arm(u64 u64SyscallNum, u64 u64Pid, u64 u64Tid) const {
+    // Scope is (syscall, pid); the tid is carried for the arming path's
+    // record and is not a discriminator here.
+    UNREFERENCED_PARAMETER(u64Tid);
     AfterScrubConfig rCfg;
     KeAcquireSpinLockAtDpcLevel(&m_oLock);
     rCfg = m_oConfig;

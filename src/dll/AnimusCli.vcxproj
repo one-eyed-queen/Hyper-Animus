@@ -39,6 +39,13 @@
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
 
+  <!-- Per-project intermediate dir: both user-mode projects would otherwise
+       share $(SolutionDir)x64\Debug and trip MSB8028 on clean/rebuild. -->
+  <PropertyGroup>
+    <IntDir>$(ProjectDir)..\..\obj\AnimusCli\$(Configuration)\</IntDir>
+    <OutDir>$(ProjectDir)..\..\x64\$(Configuration)\</OutDir>
+  </PropertyGroup>
+
   <ItemDefinitionGroup>
     <ClCompile>
       <LanguageStandard>stdcpp17</LanguageStandard>
@@ -46,6 +53,7 @@
       <RuntimeTypeInfo>false</RuntimeTypeInfo>
       <TreatWarningAsError>true</TreatWarningAsError>
       <WarningLevel>Level4</WarningLevel>
+      <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>

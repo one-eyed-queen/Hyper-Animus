@@ -181,7 +181,7 @@ bool Patch_Type1(u64 u64TablePa, const SmbiosWmiConfig& rCfg) {
 
 static SmbiosWmi g_oSmbiosWmi;
 
-SmbiosWmi& SmbiosWmi() { return g_oSmbiosWmi; }
+SmbiosWmi& Get_SmbiosWmi() { return g_oSmbiosWmi; }
 
 // Set_Config already took m_oLock on the write side, but Should_Arm and
 // Arm_Hardware_Identity (both called from every LP's VM-exit CPUID path,

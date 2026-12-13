@@ -18,11 +18,14 @@
 #include "../core/spoof/smbios_wmi.hpp"
 #include "../core/spoof/shapeshift.hpp"
 #include "../core/serial/serial_log.hpp"
+#include "../core/script/bytecode_slots.hpp"
 #include "../core/script/expr.hpp"
 #include "../core/disasm/insn.hpp"
 #include "../core/idt/idt_guard.hpp"
 #include "../core/trace/exit_trace.hpp"
 #include "../core/process/process_track.hpp"
+#include "../core/selftest/hw_validate.hpp"
+#include "process_notify.hpp"
 #include "../core/spoof/timing_jitter.hpp"
 
 #include <ntstrsafe.h>
@@ -103,6 +106,23 @@ void Apply_Hw_Bp(Vcpu& rVcpu, u32 u32Slot, u64 u64Addr, u32 u32Cond,
     KeReleaseSpinLock(&rVcpu.oHwBpLock, oOldIrql);
 
     Adjust_Conditioned_Bp_Count(pBackend, bHadCondition, bHasConditionNow);
+}
+
+// Trampoline for animus::selftest::Run_Hardware_Checks - plain function
+// pointer, not a lambda, since hw_validate.hpp stays driver-agnostic.
+void Hw_Report_Cb(void* pCtx, bool bSkipped, bool bOk, const char* pszName) {
+    auto* pOut = static_cast<AnimusSelfTestOut*>(pCtx);
+    if (bSkipped) {
+        ++pOut->u32Skipped;
+        return;
+    }
+    if (bOk) {
+        ++pOut->u32Passed;
+    } else {
+        ++pOut->u32Failed;
+        if (pOut->aFirstFailure[0] == 0)
+            RtlStringCchCopyA(pOut->aFirstFailure, sizeof(pOut->aFirstFailure), pszName);
+    }
 }
 
 // ---- IRP handlers -----------------------------------------------------------
@@ -271,6 +291,42 @@ NTSTATUS On_Device_Control(PDEVICE_OBJECT pDevice, PIRP pIrp) {
             static_cast<Paddr>(pIn->u64GpaTarget),
             static_cast<hook::PagePerm>(pIn->u8Perms));
         if (eS != Status::OK) eNt = STATUS_UNSUCCESSFUL;
+        break;
+    }
+
+    // ---- HOOK_ADD_EX: add a kind-aware page hook (shadow content or CPL-gated) --
+    case ANIMUS_IOCTL_HOOK_ADD_EX: {
+        if (ulInLen < sizeof(AnimusHookAddExIn)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
+        auto* pHm = Yggdrasil().Backend() ? Yggdrasil().Backend()->Hook_Manager() : nullptr;
+        if (!pHm) { eNt = STATUS_NOT_SUPPORTED; break; }
+        const auto* pIn = static_cast<const AnimusHookAddExIn*>(pBuf);
+        const Paddr paTarget = static_cast<Paddr>(pIn->u64GpaTarget);
+        Status eS;
+        switch (pIn->u32Kind) {
+        case ANIMUS_HOOK_KIND_EXEC:
+            eS = pHm->Add_Shadow_Hook(paTarget, pIn->aContent, nullptr, nullptr,
+                                      hook::HookKind::EXEC);
+            break;
+        case ANIMUS_HOOK_KIND_WRITE_SHADOW:
+            eS = pHm->Add_Shadow_Hook(paTarget, pIn->aContent, nullptr, nullptr,
+                                      hook::HookKind::WRITE_SHADOW);
+            break;
+        case ANIMUS_HOOK_KIND_READ_SHADOW:
+            eS = pHm->Add_Shadow_Hook(paTarget, pIn->aContent, nullptr, nullptr,
+                                      hook::HookKind::READ_SHADOW);
+            break;
+        case ANIMUS_HOOK_KIND_MBEC_KERNEL_EXEC:
+            eS = pHm->Add_Mode_Exec_Hook(paTarget, hook::HookKind::MBEC_KERNEL_EXEC);
+            break;
+        case ANIMUS_HOOK_KIND_MBEC_USER_EXEC:
+            eS = pHm->Add_Mode_Exec_Hook(paTarget, hook::HookKind::MBEC_USER_EXEC);
+            break;
+        default:
+            eS = Status::FAILED;
+            break;
+        }
+        if (eS == Status::NOT_SUPPORTED) eNt = STATUS_NOT_SUPPORTED;
+        else if (eS != Status::OK) eNt = STATUS_UNSUCCESSFUL;
         break;
     }
 
@@ -571,6 +627,34 @@ NTSTATUS On_Device_Control(PDEVICE_OBJECT pDevice, PIRP pIrp) {
         break;
     }
 
+    // ---- DEBUG_CONTINUE_ONE: resume exactly one halted LP ----------------------
+    // Everything else stays halted - the GDB stub's `vCont;c:tid` needs
+    // exactly this, which Continue_All() alone can't express.
+    case ANIMUS_IOCTL_DEBUG_CONTINUE_ONE: {
+        if (ulInLen < sizeof(AnimusDebugContinueOneIn)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
+        const auto* pIn = static_cast<const AnimusDebugContinueOneIn*>(pBuf);
+        if (pIn->u32VcpuIndex >= Yggdrasil().Lp_Count()) { eNt = STATUS_INVALID_PARAMETER; break; }
+        debug::Debug_Ctrl().Continue_One(pIn->u32VcpuIndex);
+        break;
+    }
+
+    // ---- DEBUG_CORE_STATUS: per-LP halted bitmap --------------------------------
+    case ANIMUS_IOCTL_DEBUG_CORE_STATUS: {
+        static_assert(ANIMUS_DEBUG_MAX_LP == debug::MAX_LP_COUNT,
+                      "ANIMUS_DEBUG_MAX_LP must mirror debug::MAX_LP_COUNT");
+        if (ulOutLen < sizeof(AnimusDebugCoreStatusOut)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
+        auto* pOut = static_cast<AnimusDebugCoreStatusOut*>(pBuf);
+        RtlZeroMemory(pOut, sizeof(*pOut));
+        const u32 u32Lps = Yggdrasil().Lp_Count();
+        pOut->u32LpCount = u32Lps;
+        for (u32 i = 0; i < u32Lps && i < ANIMUS_DEBUG_MAX_LP; ++i) {
+            const auto* pState = debug::Debug_Ctrl().Get_State(i);
+            pOut->au32Halted[i] = (pState && pState->u32Halted) ? 1u : 0u;
+        }
+        ulWritten = sizeof(AnimusDebugCoreStatusOut);
+        break;
+    }
+
     // ---- DEBUG_STATUS: query break state ---------------------------------------
     case ANIMUS_IOCTL_DEBUG_STATUS: {
         if (ulOutLen < sizeof(AnimusDebugStatusOut)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
@@ -578,6 +662,57 @@ NTSTATUS On_Device_Control(PDEVICE_OBJECT pDevice, PIRP pIrp) {
         pOut->u32Broken = debug::Debug_Ctrl().Is_Broken() ? 1u : 0u;
         pOut->u32LpCount = Yggdrasil().Lp_Count();
         ulWritten = sizeof(AnimusDebugStatusOut);
+        break;
+    }
+
+    // ---- BYTECODE_INSTALL: install a bytecode filter program -------------------
+    case ANIMUS_IOCTL_BYTECODE_INSTALL: {
+        static_assert(ANIMUS_BYTECODE_MAX_PROGRAM == script::ANIMUS_BYTECODE_MAX_SIZE,
+                      "ANIMUS_BYTECODE_MAX_PROGRAM must mirror script::ANIMUS_BYTECODE_MAX_SIZE");
+        if (ulInLen < sizeof(AnimusBytecodeInstallIn)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
+        const auto* pIn = static_cast<const AnimusBytecodeInstallIn*>(pBuf);
+        if (pIn->u32ProgramSize == 0 || pIn->u32ProgramSize > ANIMUS_BYTECODE_MAX_PROGRAM) {
+            eNt = STATUS_INVALID_PARAMETER; break;
+        }
+        const int iSlot = script::Bytecode_Slots().Install(
+            pIn->u32TriggerKind, pIn->u32TriggerParam,
+            pIn->aProgram, pIn->u32ProgramSize);
+        if (iSlot < 0) { eNt = STATUS_INSUFFICIENT_RESOURCES; break; }
+        break;
+    }
+
+    // ---- SINGLE_STEP: run one guest instruction on an already-halted LP -------
+    case ANIMUS_IOCTL_SINGLE_STEP: {
+        if (ulInLen < sizeof(AnimusSingleStepIn)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
+        const auto oIn = *static_cast<const AnimusSingleStepIn*>(pBuf);
+        auto& rHv = Yggdrasil();
+        if (oIn.u32VcpuIndex >= rHv.Lp_Count()) { eNt = STATUS_INVALID_PARAMETER; break; }
+        auto* pDbgState = debug::Debug_Ctrl().Get_State(oIn.u32VcpuIndex);
+        if (!pDbgState || !pDbgState->u32Halted) { eNt = STATUS_INVALID_DEVICE_STATE; break; }
+        const Status s = debug::Debug_Ctrl().Dispatch_Task(
+            oIn.u32VcpuIndex, debug::HaltedTask::SINGLE_STEP, 0);
+        if (s != Status::OK) eNt = STATUS_UNSUCCESSFUL;
+        break;
+    }
+
+    // ---- WAIT_EVENT: block for the next Break_All()/single-step stop ---------
+    case ANIMUS_IOCTL_WAIT_EVENT: {
+        if (ulInLen < sizeof(AnimusWaitEventIn)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
+        if (ulOutLen < sizeof(AnimusWaitEventOut)) { eNt = STATUS_BUFFER_TOO_SMALL; break; }
+        const auto oIn = *static_cast<const AnimusWaitEventIn*>(pBuf);
+        debug::StopInfo oStop = {};
+        const Status s = debug::Debug_Ctrl().Wait_For_Stop(oStop, oIn.u32TimeoutMs);
+        auto* pOut = static_cast<AnimusWaitEventOut*>(pBuf);
+        *pOut = {};
+        if (s == Status::TIMEOUT) {
+            pOut->u32TimedOut = 1;
+        } else {
+            pOut->u32CoreId = oStop.u32CoreId;
+            pOut->u32Reason = static_cast<u32>(oStop.eReason);
+            pOut->u64Rip    = oStop.u64Rip;
+            pOut->u64Cr3    = oStop.u64Cr3;
+        }
+        ulWritten = sizeof(AnimusWaitEventOut);
         break;
     }
 
@@ -771,6 +906,23 @@ NTSTATUS On_Device_Control(PDEVICE_OBJECT pDevice, PIRP pIrp) {
         const auto oIn = *static_cast<const AnimusProcessTrackIn*>(pBuf);
         if (process::Process_Track().Untrack(oIn.u64Pid) != Status::OK)
             eNt = STATUS_INVALID_PARAMETER;
+        break;
+    }
+
+    // ---- PROCESS_EVENTS_DRAIN: create/exit/image-load events, for the TUI's --
+    // auto-escalate feature. No staging buffer needed unlike exit-trace drain -
+    // AnimusProcessEventOut is ProcessNotify's own ring entry type too, so
+    // Drain() writes straight into the IOCTL output buffer.
+    case ANIMUS_IOCTL_PROCESS_EVENTS_DRAIN: {
+        if (ulOutLen < sizeof(AnimusProcessEventDrainOut)) {
+            eNt = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        auto* pOut = static_cast<AnimusProcessEventDrainOut*>(pBuf);
+        RtlZeroMemory(pOut, sizeof(*pOut));
+        pOut->u32Count = Process_Notify().Drain(pOut->aEntries,
+                                               ANIMUS_PROCESS_EVENT_MAX);
+        ulWritten = sizeof(AnimusProcessEventDrainOut);
         break;
     }
 
@@ -1290,8 +1442,13 @@ NTSTATUS On_Device_Control(PDEVICE_OBJECT pDevice, PIRP pIrp) {
             oRecord(oShape.Adjust_Tsc(1000) == 1050, "shapeshift.offset");
         }
 
-        ANIMUS_INFO("selftest mask=0x%x passed=%u failed=%u",
-                    u32Mask, pOut->u32Passed, pOut->u32Failed);
+        // Opt-in only - see ANIMUS_SELFTEST_HARDWARE in ioctl.hpp.
+        if ((u32Mask & ANIMUS_SELFTEST_HARDWARE) != 0) {
+            animus::selftest::Run_Hardware_Checks(pOut, &Hw_Report_Cb);
+        }
+
+        ANIMUS_INFO("selftest mask=0x%x passed=%u failed=%u skipped=%u",
+                    u32Mask, pOut->u32Passed, pOut->u32Failed, pOut->u32Skipped);
         ulWritten = sizeof(AnimusSelfTestOut);
         break;
     }

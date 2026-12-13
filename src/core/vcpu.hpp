@@ -19,9 +19,32 @@ class IVirtualization;
 class ISlat;
 
 // Per-VCPU syscall-after-scrub context (see core/emulate/after_scrub.hpp -
-// the return-path scrub behind the EFER.SCE syscall hook). Forward declared
-// here to keep vcpu.hpp free of the emulate module include graph.
-struct AfterScrubPending;
+// the return-path scrub behind the EFER.SCE syscall hook).
+//
+// Defined here, by value, because Vcpu stores one inline: the old layout
+// forward-declared this in vcpu.hpp and defined it in after_scrub.hpp,
+// which made Vcpu contain an incomplete type and broke every translation
+// unit that included vcpu.hpp first. Keeping the POD here breaks the
+// vcpu.hpp <-> after_scrub.hpp include cycle without a dangling type.
+struct AfterScrubPending {
+    bool     bArmed     = false;
+    u64      u64SyscallNum = 0;
+    u64      u64OutPtr  = 0;
+    u64      u64OutLen  = 0;
+    // The syscall's own first argument (R10 at the `syscall` entry point -
+    // ntdll's stub moves RCX there before trapping, since `syscall`
+    // clobbers RCX). For NtQuerySystemInformation this is the
+    // SystemInformationClass value; core/evade/syscall_scrub.cpp switches
+    // on it to pick a scrub narrower than "zero the first 8 bytes".
+    // Meaningless for a syscall number syscall_scrub.cpp doesn't
+    // recognize - carried anyway so arming never has to guess which
+    // syscalls will want it later.
+    u64      u64Arg0    = 0;
+    u64      u64Cr3     = 0;
+    u64      u64Pid     = 0;
+    u64      u64Tid     = 0;
+    u32      u32CoreId  = 0;
+};
 
 // Lifecycle of a Vcpu across bring-up and tear-down:
 //   IDLE -> ENABLING -> ACTIVE -> STOPPING -> IDLE

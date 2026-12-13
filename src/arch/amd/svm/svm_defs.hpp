@@ -81,6 +81,6 @@ constexpr u64 VMEXIT_MWAIT_COND   = 0x08C;
 constexpr u64 VMEXIT_XSETBV       = 0x08D;
 constexpr u64 VMEXIT_NPF          = 0x400; // nested page fault
 constexpr u64 VMEXIT_AVIC_INC_PPR = 0x401;
-constexpr u64 VMEXIT_INVALID      = -1ull; // -1: VMRUN failed (invalid vmcb)
+constexpr u64 VMEXIT_INVALID      = ~0ull; // -1: VMRUN failed (invalid vmcb)
 
 } // namespace animus::amd

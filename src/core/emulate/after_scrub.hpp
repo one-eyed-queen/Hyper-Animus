@@ -109,6 +109,6 @@ AfterScrub& After_Scrub();
 // Map a guest syscall number onto its scrub class. Caller-supplied syscall
 // sets drive what gets scrubbed; unknown numbers map to ScrubClass::NONE
 // (no scrub) and pass through.
-ScrubClass Scrub_Class_For_Syscall(u64 u64SyscallNum);
+ScrubClass Scrub_Class_For_Syscall(u64 u64SyscallNum, u64 u64Arg0);
 
 } // namespace animus::emulate

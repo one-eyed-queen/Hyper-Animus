@@ -17,8 +17,7 @@
 #pragma once
 
 #include "../../shared/types.hpp"
-
-namespace animus::amd { struct VmcbControlArea; }
+#include "../../arch/amd/svm/vmcb.hpp"
 
 namespace animus::event {
 

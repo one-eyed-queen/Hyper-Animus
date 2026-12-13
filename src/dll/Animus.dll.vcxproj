@@ -20,6 +20,10 @@
   <PropertyGroup Label="Globals">
     <ProjectGuid>{B2C1F3A9-44E7-4D2B-9F18-0A7C3D8E5F61}</ProjectGuid>
     <RootNamespace>AnimusDll</RootNamespace>
+    <!-- Project is named Animus.dll, so the default link output would be
+         Animus.dll.dll and mismatch the .def LIBRARY directive. Pin the target
+         name to Animus so the output is Animus.dll as documented. -->
+    <TargetName>Animus</TargetName>
     <!-- The DLL target; the CLI is a separate project or linked post-build. -->
     <ConfigurationType>DynamicLibrary</ConfigurationType>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
@@ -40,6 +44,13 @@
   </PropertyGroup>
 
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+
+  <!-- Per-project intermediate dir: both user-mode projects would otherwise
+       share $(SolutionDir)x64\Debug and trip MSB8028 on clean/rebuild. -->
+  <PropertyGroup>
+    <IntDir>$(ProjectDir)..\..\obj\AnimusDll\$(Configuration)\</IntDir>
+    <OutDir>$(ProjectDir)..\..\x64\$(Configuration)\</OutDir>
+  </PropertyGroup>
 
   <ItemDefinitionGroup>
     <ClCompile>

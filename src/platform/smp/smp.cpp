@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "smp.hpp"
+#include "../wdk_compat.hpp"
 #include "../../platform/codex/codex.hpp"
 
 namespace animus::smp {

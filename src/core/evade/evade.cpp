@@ -8,7 +8,7 @@ namespace animus::evade {
 
 static Evade g_oEvade;
 
-Evade& Evade() { return g_oEvade; }
+Evade& Get_Evade() { return g_oEvade; }
 
 // Set_Config (PASSIVE_LEVEL, via IOCTL) and Should_Arm/Should_Hijack
 // (every LP's VM-exit path, already at DISPATCH_LEVEL) touched the same

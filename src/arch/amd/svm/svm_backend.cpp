@@ -5,6 +5,7 @@
 #include "../npt/npt.hpp"
 #include "../../x86/msr_defs.hpp"
 #include "../../x86/cpuid_defs.hpp"
+#include "../../x86/dr_access.hpp"
 #include "../../../core/vcpu.hpp"
 #include "../../../core/exit/exit_dispatch.hpp"
 #include "../../../platform/cpu/cpuid.hpp"
@@ -15,6 +16,7 @@
 #include "../../../platform/memory/pool.hpp"
 #include "../../../platform/codex/codex.hpp"
 #include "../../../shared/bits.hpp"
+#include "../../../shared/kernel_cpp.hpp"
 #include "../../../core/filter/filter.hpp"
 #include "../../../core/hook/hook.hpp"
 #include "../../../core/spoof/shapeshift.hpp"
@@ -314,8 +316,20 @@ public:
 
     void Disable_On_Cpu(Vcpu& oVcpu) override {
         if (oVcpu.pVendorState) {
-            Asm_Vmmcall();
             auto* p = static_cast<SvmState*>(oVcpu.pVendorState);
+            // Mirror of the VMX fix (see Vmx::Disable_On_Cpu): only issue the
+            // teardown VMMCALL if this LP is still a live guest. A fatal #VMEXIT
+            // devirtualizes the LP in place - clears EFER.SVME and sets
+            // u64ExitVm=1 - while leaving pVendorState set. VMMCALL on an LP
+            // with SVME cleared faults #UD and bugchecks 0x1E. Key off the real
+            // lifecycle flag, not the allocation.
+            if (!p->u64ExitVm) {
+                Asm_Vmmcall();  // live guest -> #VMEXIT -> HC teardown -> SVME off
+            } else {
+                u64 u64Efer = cpu::Read_Msr(x86::IA32_EFER);
+                if (u64Efer & EFER_SVME)
+                    cpu::Write_Msr(x86::IA32_EFER, u64Efer & ~x86::EFER_SVME);
+            }
             Free_Svm_State(p);
             oVcpu.pVendorState = nullptr;
         } else {
@@ -1380,7 +1394,7 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
             return true;
         }
 
-        u64 u64Val = __readdr(u32Dr);
+        u64 u64Val = x86::Read_Dr(u32Dr);
         if (pState->pShapeshift)
             pState->pShapeshift->Handle_Dr_Read(u32Dr, u64Val);
         Write_Cr_Dr_Gpr(u32Gpr, pState, rVmcb, u64Val);
@@ -1419,7 +1433,7 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
         if (pState->pShapeshift && pState->pShapeshift->Handle_Dr_Write(u32Dr, u64Val)) {
             // Shadow absorbed the write; don't touch the real DR.
         } else {
-            __writedr(u32Dr, u64Val);
+            x86::Write_Dr(u32Dr, u64Val);
         }
         Advance_Rip(rVmcb.oControl, rVmcb.oSave);
         return true;
@@ -1451,7 +1465,7 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
                 else                   __outdwordstring(u16Port, reinterpret_cast<unsigned long*>(ru64Ptr), u32Count);
             }
             const u64 u64Delta = static_cast<u64>(u32Count) * u32Size;
-            ru64Ptr += (rVmcb.oSave.u64Rflags & (1ull << 10)) ? -u64Delta : u64Delta;
+            ru64Ptr += (rVmcb.oSave.u64Rflags & (1ull << 10)) ? (0ull - u64Delta) : u64Delta;
             if (bRep)
                 pState->aGuestGprs[1] = 0;  // RCX = 0
         } else if (u32Size) {
@@ -1766,7 +1780,7 @@ static bool Handle_Svm_Exit_Body(SvmState* pState) {
         for (u32 s = 0; s < 4; ++s) {
             const auto& bp = aLocalBp[s];
             if (bp.bEnabled) {
-                __writedr(s, bp.u64Address);
+                x86::Write_Dr(s, bp.u64Address);
                 u64Dr7 |= (1ull << (s * 2));
                 const u32 u32CondShift = 16 + s * 4;
                 const u32 u32LenShift  = 18 + s * 4;
@@ -1864,8 +1878,16 @@ extern "C" bool Handle_Svm_Exit(SvmState* pState) {
 }
 
 IVirtualization* Create_Svm_Backend() {
-    static SvmBackend s_oBackend;
-    return &s_oBackend;
+    // Same atexit-free singleton construction as Create_Vmx_Backend:
+    // kernel mode cannot link the CRT destructor registration that a
+    // function-local static with a non-trivial destructor emits.
+    alignas(SvmBackend) static u8 s_aBackend[sizeof(SvmBackend)];
+    static bool s_bBackendConstructed = false;
+    if (!s_bBackendConstructed) {
+        new (s_aBackend) SvmBackend();
+        s_bBackendConstructed = true;
+    }
+    return reinterpret_cast<SvmBackend*>(s_aBackend);
 }
 
 } // namespace animus::amd

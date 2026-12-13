@@ -14,6 +14,7 @@
 #include "../../shared/status.hpp"
 #include "../../shared/vendor_id.hpp"
 #include "../../platform/cpu/vendor_detect.hpp"
+#include "../slat.hpp"
 
 namespace animus::hcall {
 
@@ -69,7 +70,9 @@ struct HypercallContext {
 // unrecognised key).
 //
 // pSlat, pHookMgr may be null if the backend has no SLAT/hooks.
-class ISlat;
+// ISlat is animus::ISlat (core/slat.hpp, included above); the old
+// hcall-local forward declaration shadowed it and left the inline
+// Dispatch body calling through an incomplete type.
 
 } // namespace animus::hcall
 

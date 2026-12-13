@@ -46,7 +46,7 @@ class SmbiosWmi {
 public:
     // Replace the configuration wholesale. Resets the one-shot armed state so
     // the next matching exit re-applies the (possibly new) strings.
-    static Status Set_Config(const SmbiosWmiConfig& rCfg);
+    Status Set_Config(const SmbiosWmiConfig& rCfg);
 
     const SmbiosWmiConfig& Get_Config() const { return m_oConfig; }
 
@@ -78,6 +78,6 @@ private:
     u64             m_u64Rejected = 0;
 };
 
-SmbiosWmi& SmbiosWmi();
+SmbiosWmi& Get_SmbiosWmi();
 
 } // namespace animus::spoof

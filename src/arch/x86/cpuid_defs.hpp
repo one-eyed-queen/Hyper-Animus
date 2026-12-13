@@ -4,6 +4,7 @@
 #pragma once
 
 #include "../../shared/types.hpp"
+#include <intrin.h>
 
 namespace animus::x86 {
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "npt.hpp"
 #include "../../../platform/memory/contiguous.hpp"
+#include "../../../platform/wdk_compat.hpp"
 
 namespace animus::amd {
 
@@ -41,8 +42,12 @@ Status NptSlat::Build_Identity_Map() {
     ANIMUS_TRACE_FN();
     Release();
 
-    const u64 u64Pages   = MmGetNumberOfPhysicalPages();
-    u64 u64MaxAddr       = (u64Pages * PAGE_SIZE + (1ull << 30) - 1) & ~((1ull << 30) - 1);
+    const u64 u64Pages   = wdkcompat::Physical_Page_Count();
+    // Size from the top of physical memory, not the page count (see the
+    // matching note in ept.cpp): >4GB RAM remapped above the MMIO hole lives
+    // beyond page_count*PAGE_SIZE and would otherwise be left unmapped.
+    const u64 u64Top     = wdkcompat::Highest_Physical_Address();
+    u64 u64MaxAddr       = (u64Top + (1ull << 30) - 1) & ~((1ull << 30) - 1);
     if (u64MaxAddr > (512ull << 30)) u64MaxAddr = 512ull << 30;
     if (u64MaxAddr < (4ull << 30))   u64MaxAddr = 4ull << 30;
     const u32 u32GbCount = static_cast<u32>(u64MaxAddr >> 30);

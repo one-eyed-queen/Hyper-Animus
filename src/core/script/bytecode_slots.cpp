@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "bytecode_slots.hpp"
+#ifdef _KERNEL_MODE
+// No <cstring> in the kernel TU: the desktop vcruntime.h it pulls in
+// collides with the WDK's km\crt headers under /WX (C4083 + C4005 chain).
+// RtlCopyMemory is the same operation without the CRT header.
+#else
 #include <cstring>
+#endif
 
 namespace animus::script {
 
@@ -27,7 +33,11 @@ int BytecodeSlots::Install(u32 u32TriggerKind, u32 u32TriggerParam,
     rSlot.u32TriggerKind  = u32TriggerKind;
     rSlot.u32TriggerParam = u32TriggerParam;
     rSlot.u32Size         = u32Size;
+#ifdef _KERNEL_MODE
+    RtlCopyMemory(rSlot.aProgram, pProgram, u32Size);
+#else
     memcpy(rSlot.aProgram, pProgram, u32Size);
+#endif
     rSlot.bUsed = true;
     return iFree;
 }

@@ -125,7 +125,7 @@ public:
     // processor's IDT (SIDT + guest-physical reads) and applies page
     // protection through pHooks. pBackend is only needed for the LIDT
     // trampoline and may be null when the policy is ALLOW.
-    static Status Configure(const IdtGuardConfig& rCfg,
+    Status Configure(const IdtGuardConfig& rCfg,
                             IVirtualization* pBackend,
                             hook::HookManager* pHooks);
 

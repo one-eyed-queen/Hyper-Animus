@@ -52,7 +52,7 @@ struct EvadeConfig {
 
 class Evade {
 public:
-    static Status Set_Config(const EvadeConfig& rCfg);
+    Status Set_Config(const EvadeConfig& rCfg);
     const EvadeConfig& Get_Config() const { return m_oConfig; }
 
     // True when the guest CPUID leaf of an in-scope process is the
@@ -89,6 +89,6 @@ private:
     void Reject_Counter_Add();
 };
 
-Evade& Evade();
+Evade& Get_Evade();
 
 } // namespace animus::evade

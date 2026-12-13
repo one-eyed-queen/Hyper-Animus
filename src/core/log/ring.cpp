@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "ring.hpp"
-#include <cstring>
 
 #ifdef _KERNEL_MODE
 #include <ntddk.h>
 #else
+#include <cstring>
 #include <cstdint>
 static inline uint64_t Rdtsc_Fallback() {
 #ifdef _MSC_VER
@@ -53,8 +53,13 @@ bool Ring::Produce(EntryKind eKind, Priority ePrio,
     rEntry.oHeader.ePrio        = ePrio;
     rEntry.oHeader.u32CoreId    = m_u32CoreId;
 
-    if (u16Len > 0 && pPayload)
+    if (u16Len > 0 && pPayload) {
+#ifdef _KERNEL_MODE
+        RtlCopyMemory(rEntry.aPayload, pPayload, u16Len);
+#else
         memcpy(rEntry.aPayload, pPayload, u16Len);
+#endif
+    }
 
     // Store barrier: ensure the entry is fully written before the
     // consumer sees the advanced write position.
