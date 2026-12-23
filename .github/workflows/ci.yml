@@ -1,0 +1,30 @@
+name: ci
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: structure check
+        run: python scripts/check_structure.py
+      - name: style check
+        run: python scripts/check_style.py
+
+  unit-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: configure
+        run: cmake -S tests -B build/tests
+      - name: build
+        run: cmake --build build/tests --config Debug
+      - name: test
+        run: ctest --test-dir build/tests -C Debug --output-on-failure
