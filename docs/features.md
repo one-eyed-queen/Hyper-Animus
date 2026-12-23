@@ -78,6 +78,15 @@ Off by default, caller configured, no baked in values.
 | polled 16550 serial log | `serial` | [serial](serial.md) |
 | guest IDT snapshot / page guard / LIDT gate | `idt` | [idt-guard](idt-guard.md) |
 
+## Driverless mode (WHP)
+
+A second way in, for when you can't ship a signed driver: the Windows Hypervisor
+Platform backend (`src/whp/`) runs as an ordinary user-mode process. No driver,
+no signing. It can't shape what the guest sees (that layer is Hyper-V's), so it's
+not a stealth path - but it gets you a partition, guest memory, a vCPU, and
+syscall interception/emulation with per-call `PASS`/`NOTIFY`/`REDIRECT`/`SUPPRESS`
+policy. See [whp-driverless](whp-driverless.md).
+
 ## Things to build on
 
 - The numbered hypercall gate (`core/hypercall`).

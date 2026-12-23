@@ -8,6 +8,7 @@
 | Intel | VT-x required. Core 2 / Xeon 5100 (2006) onward; EPT, VPID, PML, MBEC, VMFUNC, TSC scaling used when present |
 | AMD | SVM required. Athlon 64 X2 / Barcelona (2007) onward; NPT, NRIPS used when present |
 | another hypervisor | detected and reported (`status` nested-HV flag). Hyper-V/VBS has to be off for `start` to work |
+| driverless (WHP) | user-mode backend (`src/whp/`); needs Hyper-V/VBS *on*, no driver. See [whp-driverless](whp-driverless.md) |
 
 ## When the CPU is missing stuff
 
